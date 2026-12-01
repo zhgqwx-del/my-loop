@@ -1,0 +1,538 @@
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct RunOptions {
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub prompt: String,
+}
+
+pub struct Event {
+    pub kind: &'static str,
+    pub message: String,
+    pub thread_id: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Interrupted,
+}
+
+const INITIALIZE: i64 = 1;
+const START_THREAD: i64 = 2;
+const START_TURN: i64 = 3;
+const INTERRUPT_TURN: i64 = 4;
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+struct Server {
+    process: Child,
+    input: Option<ChildStdin>,
+    output: mpsc::Receiver<Result<Value, &'static str>>,
+}
+
+impl Server {
+    fn spawn(options: &RunOptions) -> Result<Self, String> {
+        let process = Command::new(&options.executable)
+            .args([
+                "app-server",
+                "--stdio",
+                "--disable",
+                "hooks",
+                "--disable",
+                "apps",
+                "--disable",
+                "plugins",
+                "--disable",
+                "multi_agent_v2",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "web_search=\"disabled\"",
+                "-c",
+                "shell_environment_policy.inherit=\"core\"",
+                "-c",
+                "memories.use_memories=false",
+                "-c",
+                "memories.generate_memories=false",
+                "-c",
+                "analytics.enabled=false",
+            ])
+            .current_dir(&options.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "无法启动 Codex App Server，请检查执行文件和工作目录。".to_string())?;
+
+        let (sender, output) = mpsc::sync_channel(64);
+        let mut server = Self {
+            process,
+            input: None,
+            output,
+        };
+        server.input = server.process.stdin.take();
+        let stdout = server
+            .process
+            .stdout
+            .take()
+            .ok_or("无法打开 Codex 进程的输出管道。")?;
+        thread::Builder::new()
+            .name("myloop-codex-stdout".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    let received = match reader
+                        .by_ref()
+                        .take((MAX_MESSAGE_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut line)
+                    {
+                        Ok(0) => break,
+                        Ok(size) if size <= MAX_MESSAGE_BYTES => serde_json::from_slice(&line)
+                            .map_err(|_| "Codex 返回了无效的协议消息。"),
+                        Ok(_) => Err("Codex 协议消息超出了允许的大小。"),
+                        Err(_) => Err("无法读取 Codex 的协议消息。"),
+                    };
+                    let failed = received.is_err();
+                    if sender.send(received).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| "无法启动 Codex 输出读取器。".to_string())?;
+        Ok(server)
+    }
+
+    fn send(&mut self, message: Value) -> Result<(), String> {
+        let mut line = serde_json::to_vec(&message).map_err(|_| "无法编码 Codex 协议请求。")?;
+        line.push(b'\n');
+        let input = self.input.as_mut().ok_or("Codex 输入管道已经关闭。")?;
+        input
+            .write_all(&line)
+            .and_then(|_| input.flush())
+            .map_err(|_| "无法向 Codex 发送协议请求。".to_string())
+    }
+
+    fn request(&mut self, id: i64, method: &'static str, params: Value) -> Result<(), String> {
+        self.send(json!({"id": id, "method": method, "params": params}))
+    }
+
+    fn receive(&self) -> Result<Option<Value>, String> {
+        match self.output.recv_timeout(POLL_INTERVAL) {
+            Ok(Ok(message)) => Ok(Some(message)),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("Codex 进程在返回运行结果前关闭了输出。".to_string())
+            }
+        }
+    }
+
+    fn reply(
+        &mut self,
+        id: i64,
+        stop: &AtomicBool,
+        failure: &'static str,
+    ) -> Result<Option<Value>, String> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Some(message) = self.receive()? else {
+                continue;
+            };
+            if let Some(method) = message["method"].as_str() {
+                if let Some(id) = message.get("id") {
+                    self.deny(id, method)?;
+                    return Err("Codex 在运行初始化期间发起了此模式不支持的请求。".to_string());
+                }
+                continue;
+            }
+            if message["id"].as_i64() == Some(id) {
+                return message
+                    .get("result")
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| failure.to_string());
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Err("等待 Codex 初始化响应超时。".to_string())
+    }
+
+    fn deny(&mut self, id: &Value, method: &str) -> Result<(), String> {
+        let rejection = match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                json!({"id": id, "result": {"decision": "decline"}})
+            }
+            "execCommandApproval" | "applyPatchApproval" => {
+                json!({"id": id, "result": {"decision": {"denied": {"rejection": "MyLoop read-only mode"}}}})
+            }
+            "item/permissions/requestApproval" => {
+                json!({"id": id, "result": {"permissions": {}, "scope": "turn"}})
+            }
+            "mcpServer/elicitation/request" => {
+                json!({"id": id, "result": {"action": "decline", "content": null}})
+            }
+            _ => {
+                json!({"id": id, "error": {"code": -32601, "message": "Unsupported in MyLoop read-only mode"}})
+            }
+        };
+        self.send(rejection)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Close stdio before giving the server a short window to shut down itself.
+        self.input.take();
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        while Instant::now() < deadline {
+            match self.process.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(POLL_INTERVAL),
+                Err(_) => break,
+            }
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn protocol_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+fn report(
+    emit: &mut impl FnMut(Event),
+    kind: &'static str,
+    message: &'static str,
+    thread_id: Option<&str>,
+    turn_id: Option<&str>,
+) {
+    emit(Event {
+        kind,
+        message: message.to_string(),
+        thread_id: thread_id.map(str::to_owned),
+        turn_id: turn_id.map(str::to_owned),
+    });
+}
+
+fn verify_thread(result: &Value) -> Result<&str, String> {
+    // Codex omits networkAccess when it has the schema's default false value.
+    let no_network = result["sandbox"]
+        .get("networkAccess")
+        .map_or(true, |value| value.as_bool() == Some(false));
+    if result["sandbox"]["type"] != "readOnly" || !no_network || result["approvalPolicy"] != "never"
+    {
+        return Err("Codex 未确认只读、禁止工具联网且不升级权限的设置，运行已停止。".to_string());
+    }
+    protocol_id(&result["thread"]["id"]).ok_or_else(|| "Codex 没有返回有效的线程标识。".to_string())
+}
+
+pub fn run(
+    options: RunOptions,
+    stop: Arc<AtomicBool>,
+    mut emit: impl FnMut(Event),
+) -> Result<Outcome, String> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(Outcome::Interrupted);
+    }
+    let cwd = options
+        .cwd
+        .to_str()
+        .ok_or("Codex 工作目录需要有效的 UTF-8 路径。")?;
+    let mut server = Server::spawn(&options)?;
+    report(
+        &mut emit,
+        "server_started",
+        "已启动本地 Codex App Server。",
+        None,
+        None,
+    );
+    server.request(INITIALIZE, "initialize", json!({"clientInfo": {"name": "myloop", "title": "MyLoop", "version": env!("CARGO_PKG_VERSION")}}))?;
+    if server
+        .reply(
+            INITIALIZE,
+            &stop,
+            "Codex 初始化失败，请确认本机 App Server 版本。",
+        )?
+        .is_none()
+    {
+        return Ok(Outcome::Interrupted);
+    }
+    server.send(json!({"method": "initialized"}))?;
+    server.request(
+        START_THREAD,
+        "thread/start",
+        json!({
+            "cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": true,
+        }),
+    )?;
+    let Some(result) = server.reply(
+        START_THREAD,
+        &stop,
+        "Codex 无法启动只读线程，请检查本机配置和目录访问权限。",
+    )?
+    else {
+        return Ok(Outcome::Interrupted);
+    };
+    let thread_id = verify_thread(&result)?;
+    report(
+        &mut emit,
+        "thread_started",
+        "已建立只读 Codex 线程。",
+        Some(thread_id),
+        None,
+    );
+    if stop.load(Ordering::Acquire) {
+        return Ok(Outcome::Interrupted);
+    }
+    server.request(
+        START_TURN,
+        "turn/start",
+        json!({
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": options.prompt}],
+            "approvalPolicy": "never",
+            "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
+        }),
+    )?;
+    run_turn(&mut server, thread_id, &stop, &mut emit)
+}
+
+fn run_turn(
+    server: &mut Server,
+    thread_id: &str,
+    stop: &AtomicBool,
+    emit: &mut impl FnMut(Event),
+) -> Result<Outcome, String> {
+    let start_deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut turn_id: Option<String> = None;
+    let mut interrupt_deadline = None;
+    let mut interrupt_sent = false;
+    let mut agent_activity_reported = false;
+    loop {
+        let now = Instant::now();
+        if stop.load(Ordering::Acquire) {
+            interrupt_deadline.get_or_insert(now + INTERRUPT_TIMEOUT);
+        }
+        if let Some(deadline) = interrupt_deadline {
+            if now >= deadline {
+                report(
+                    emit,
+                    "turn_interrupted",
+                    "未收到 Codex 中断回执，开始回收本地进程。",
+                    Some(thread_id),
+                    turn_id.as_deref(),
+                );
+                return Ok(Outcome::Interrupted);
+            }
+            if let Some(id) = &turn_id {
+                if !interrupt_sent {
+                    interrupt_sent = true;
+                    if server
+                        .request(
+                            INTERRUPT_TURN,
+                            "turn/interrupt",
+                            json!({"threadId": thread_id, "turnId": id}),
+                        )
+                        .is_err()
+                    {
+                        report(
+                            emit,
+                            "turn_interrupted",
+                            "无法向 Codex 发送中断请求，开始回收本地进程。",
+                            Some(thread_id),
+                            Some(id),
+                        );
+                        return Ok(Outcome::Interrupted);
+                    }
+                    report(
+                        emit,
+                        "interrupt_requested",
+                        "已请求 Codex 中断当前轮。",
+                        Some(thread_id),
+                        Some(id),
+                    );
+                }
+            }
+        } else if turn_id.is_none() && now >= start_deadline {
+            return Err("等待 Codex 开始当前轮超时。".to_string());
+        }
+
+        let message = match server.receive() {
+            Ok(Some(message)) => message,
+            Ok(None) => continue,
+            Err(_) if interrupt_deadline.is_some() => {
+                report(
+                    emit,
+                    "turn_interrupted",
+                    "Codex 已断开连接，未返回中断回执。",
+                    Some(thread_id),
+                    turn_id.as_deref(),
+                );
+                return Ok(Outcome::Interrupted);
+            }
+            Err(error) => return Err(error),
+        };
+        let method = message["method"].as_str();
+        let params = &message["params"];
+        if let (Some(method), Some(id)) = (method, message.get("id")) {
+            server.deny(id, method)?;
+            let (kind, text) = match method {
+                "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval"
+                | "execCommandApproval"
+                | "applyPatchApproval" => ("approval_denied", "已拒绝 Codex 的权限升级请求。"),
+                _ => {
+                    interrupt_deadline.get_or_insert_with(|| Instant::now() + INTERRUPT_TIMEOUT);
+                    (
+                        "input_unsupported",
+                        "Codex 请求了当前只读运行不支持的输入，将中断本轮。",
+                    )
+                }
+            };
+            report(emit, kind, text, Some(thread_id), turn_id.as_deref());
+            continue;
+        }
+
+        let start_response = message["id"].as_i64() == Some(START_TURN);
+        let turn_notification = [Some("turn/started"), Some("turn/completed")].contains(&method)
+            && params["threadId"] == thread_id;
+        if start_response || turn_notification {
+            let turn = if start_response {
+                &message["result"]["turn"]
+            } else {
+                &params["turn"]
+            };
+            let Some(id) = protocol_id(&turn["id"]) else {
+                return Err("Codex 未能开始本轮，请检查本机登录、模型可用性与连接。".to_string());
+            };
+            if turn_id.as_deref().is_some_and(|current| current != id) {
+                continue;
+            }
+            if turn_id.is_none() {
+                turn_id = Some(id.to_owned());
+                report(
+                    emit,
+                    "turn_started",
+                    "Codex 已开始处理当前轮。",
+                    Some(thread_id),
+                    Some(id),
+                );
+            }
+            if method == Some("turn/completed") {
+                return match turn["status"].as_str() {
+                    Some("completed") => {
+                        report(
+                            emit,
+                            "turn_completed",
+                            "Codex 当前轮已完成。",
+                            Some(thread_id),
+                            Some(id),
+                        );
+                        Ok(Outcome::Completed)
+                    }
+                    Some("interrupted") => {
+                        report(
+                            emit,
+                            "turn_interrupted",
+                            "Codex 已确认当前轮中断。",
+                            Some(thread_id),
+                            Some(id),
+                        );
+                        Ok(Outcome::Interrupted)
+                    }
+                    Some("failed") if interrupt_deadline.is_some() => {
+                        report(
+                            emit,
+                            "turn_interrupted",
+                            "Codex 在等待中断回执期间结束了当前轮。",
+                            Some(thread_id),
+                            Some(id),
+                        );
+                        Ok(Outcome::Interrupted)
+                    }
+                    Some("failed") => {
+                        Err("Codex 当前轮失败，请检查本机登录、模型可用性与连接。".to_string())
+                    }
+                    _ => Err("Codex 返回了无法识别的运行结果。".to_string()),
+                };
+            }
+            continue;
+        }
+
+        if interrupt_deadline.is_some() {
+            continue;
+        }
+        let Some(id) = turn_id.as_deref() else {
+            continue;
+        };
+        if params["threadId"] != thread_id || params["turnId"] != id {
+            continue;
+        }
+        // Forward only event labels. Raw protocol payloads and diagnostics may contain secrets.
+        let progress = match (method, params["item"]["type"].as_str()) {
+            (Some("item/agentMessage/delta"), _) | (Some("item/started"), Some("agentMessage"))
+                if !agent_activity_reported =>
+            {
+                agent_activity_reported = true;
+                Some(("agent_activity", "Codex 正在生成回复。"))
+            }
+            (Some("item/started"), Some("commandExecution")) => {
+                Some(("tool_started", "Codex 开始执行受沙箱约束的本地命令。"))
+            }
+            (Some("item/completed"), Some("commandExecution")) => {
+                Some(("tool_completed", "Codex 已结束一项本地命令。"))
+            }
+            _ => None,
+        };
+        if let Some((kind, text)) = progress {
+            report(emit, kind, text, Some(thread_id), Some(id));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_verified_read_only_threads() {
+        let mut reply = json!({
+            "sandbox": {"type": "readOnly"},
+            "approvalPolicy": "never",
+            "thread": {"id": "thread-1"},
+        });
+        assert_eq!(verify_thread(&reply).unwrap(), "thread-1");
+        reply["sandbox"]["networkAccess"] = json!(true);
+        assert!(verify_thread(&reply).is_err());
+        reply["sandbox"]["networkAccess"] = json!(false);
+        reply["approvalPolicy"] = json!("on-request");
+        assert!(verify_thread(&reply).is_err());
+        reply["approvalPolicy"] = json!("never");
+        reply["sandbox"]["type"] = json!("workspaceWrite");
+        assert!(verify_thread(&reply).is_err());
+    }
+}
