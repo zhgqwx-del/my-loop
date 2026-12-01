@@ -1,4 +1,6 @@
-use crate::{codex, github::Issue, workspace::Prepared};
+use crate::{
+    candidate::Candidate, codex, github::Issue, publish::PullRequest, workspace::Prepared,
+};
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -14,6 +16,13 @@ pub struct Job {
     pub issue: Issue,
     pub directory: PathBuf,
     pub stop: Arc<AtomicBool>,
+    pub mode: codex::Mode,
+}
+
+pub struct PublishJob {
+    pub id: i64,
+    pub directory: PathBuf,
+    pub candidate: Candidate,
 }
 
 #[derive(Serialize)]
@@ -29,11 +38,13 @@ struct Run {
     id: String,
     task_id: String,
     status: String,
+    mode: String,
     work_directory: Option<String>,
     baseline_sha: Option<String>,
     thread_id: Option<String>,
     turn_id: Option<String>,
     error: Option<String>,
+    candidate: Option<Candidate>,
     events: Vec<Event>,
 }
 
@@ -54,6 +65,13 @@ struct Active {
 struct Inner {
     db: Connection,
     active: Option<Active>,
+    publishing: Option<i64>,
+}
+
+impl Inner {
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.publishing.is_some()
+    }
 }
 
 pub struct Store {
@@ -92,6 +110,9 @@ impl Store {
                thread_id TEXT, turn_id TEXT, error TEXT
              );
              CREATE INDEX IF NOT EXISTS run_task ON run(task_id,id);
+             CREATE TABLE IF NOT EXISTS delivery (
+               run_id INTEGER PRIMARY KEY REFERENCES run(id), mode TEXT NOT NULL, candidate TEXT
+             );
              CREATE TABLE IF NOT EXISTS event (
                sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL REFERENCES run(id),
                kind TEXT NOT NULL, message TEXT NOT NULL,
@@ -101,12 +122,19 @@ impl Store {
              BEGIN;
              INSERT INTO event(run_id,kind,message)
                SELECT id,'interrupted','上次应用退出，运行未收到结束确认。' FROM run
-               WHERE status IN ('starting','running','stopping');
-             UPDATE run SET status='interrupted' WHERE status IN ('starting','running','stopping');
+               WHERE status IN ('starting','running','stopping','checking');
+             UPDATE run SET status='interrupted' WHERE status IN ('starting','running','stopping','checking');
+             UPDATE delivery SET candidate=json_set(candidate, '$.publishing', json('false'),
+               '$.publishError', '上次发布尚未确认。重试时会先核对 GitHub。')
+               WHERE json_extract(candidate,'$.publishing')=1;
              COMMIT;",
         ).map_err(storage_error)?;
         Ok(Self {
-            inner: Mutex::new(Inner { db, active: None }),
+            inner: Mutex::new(Inner {
+                db,
+                active: None,
+                publishing: None,
+            }),
             directory,
             quit: AtomicBool::new(false),
             _lock: lock,
@@ -124,7 +152,7 @@ impl Store {
 
     pub fn import(&self, issue: Issue) -> Result<Snapshot, String> {
         let mut inner = self.lock()?;
-        if inner.active.is_some() {
+        if inner.busy() {
             return Err("请先完成或停止当前运行，再导入工单。".to_owned());
         }
         let payload = serde_json::to_string(&issue).map_err(storage_error)?;
@@ -146,9 +174,9 @@ impl Store {
         Ok(snapshot)
     }
 
-    pub fn begin(&self, task_id: &str) -> Result<(Job, Snapshot), String> {
+    pub fn begin(&self, task_id: &str, mode: codex::Mode) -> Result<(Job, Snapshot), String> {
         let mut inner = self.lock()?;
-        if inner.active.is_some() || self.quit_after_run() {
+        if inner.busy() || self.quit_after_run() {
             return Err("已有活动运行。".to_owned());
         }
         let tx = inner.db.transaction().map_err(storage_error)?;
@@ -156,13 +184,38 @@ impl Store {
             "SELECT issue.snapshot FROM selection JOIN issue USING(task_id) WHERE selection.task_id=?1",
             [task_id], |row| row.get(0),
         ).optional().map_err(storage_error)?.ok_or_else(|| "请先导入并选中 GitHub Issue。".to_owned())?;
-        let issue = serde_json::from_str(&payload).map_err(storage_error)?;
+        let issue: Issue = serde_json::from_str(&payload).map_err(storage_error)?;
+        if matches!(mode, codex::Mode::Repair) {
+            if issue.number != 1 || issue.state != "open" || issue.default_branch != "main" {
+                return Err("修复试点仅绑定当前公开仓库 main 上的 Issue #1。".to_owned());
+            }
+            let published: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM delivery JOIN run ON run.id=delivery.run_id
+                 WHERE run.task_id=?1 AND json_type(delivery.candidate,'$.pr')='object')",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if published {
+                return Err("此试点已经有草稿 PR，请在 GitHub 继续复核。".to_owned());
+            }
+        }
         tx.execute(
             "INSERT INTO run(task_id,issue_snapshot,status) VALUES (?1,?2,'starting')",
             params![task_id, payload],
         )
         .map_err(storage_error)?;
         let id = tx.last_insert_rowid();
+        let stored_mode = match mode {
+            codex::Mode::Observe => "observe",
+            codex::Mode::Repair => "repair",
+        };
+        tx.execute(
+            "INSERT INTO delivery(run_id,mode) VALUES (?1,?2)",
+            params![id, stored_mode],
+        )
+        .map_err(storage_error)?;
         insert_event(&tx, id, "starting", "已提交 Codex 启动请求。")?;
         let snapshot = snapshot_from(&tx)?;
         tx.commit().map_err(storage_error)?;
@@ -178,6 +231,7 @@ impl Store {
                 issue,
                 directory,
                 stop,
+                mode,
             },
             snapshot,
         ))
@@ -234,6 +288,10 @@ impl Store {
             let _ = mark_stop(&mut inner);
             return true;
         }
+        if inner.publishing.is_some() {
+            self.quit.store(true, Ordering::Release);
+            return true;
+        }
         false
     }
 
@@ -244,7 +302,7 @@ impl Store {
     pub fn finish(&self, id: i64, result: Result<codex::Outcome, String>) -> Result<(), String> {
         let mut inner = self.lock()?;
         let (status, message, error) = match result {
-            Ok(codex::Outcome::Completed) => ("completed", "已收到 Codex 会话完成确认。", None),
+            Ok(codex::Outcome::Completed) => ("completed", "本次运行已完成。", None),
             Ok(codex::Outcome::Interrupted) => ("interrupted", "本次运行已停止。", None),
             Err(error) => ("failed", "本次运行已结束，请查看异常原因。", Some(error)),
         };
@@ -258,6 +316,121 @@ impl Store {
         insert_event(&tx, id, status, message)?;
         tx.commit().map_err(storage_error)
     }
+
+    pub fn checking(&self, id: i64) -> Result<(), String> {
+        let mut inner = self.lock()?;
+        let tx = inner.db.transaction().map_err(storage_error)?;
+        tx.execute(
+            "UPDATE run SET status='checking' WHERE id=?1 AND status='running'",
+            [id],
+        )
+        .map_err(storage_error)?;
+        insert_event(
+            &tx,
+            id,
+            "checking",
+            "Codex 已结束修复，正在核对候选并运行回归。",
+        )?;
+        tx.commit().map_err(storage_error)
+    }
+
+    pub fn save_candidate(&self, id: i64, candidate: &Candidate) -> Result<(), String> {
+        let inner = self.lock()?;
+        update_candidate(&inner.db, id, candidate)
+    }
+
+    pub fn begin_publish(&self, run_id: &str, sha: &str) -> Result<(PublishJob, Snapshot), String> {
+        let mut inner = self.lock()?;
+        if inner.busy() || self.quit_after_run() {
+            return Err("已有正在执行的操作。".to_owned());
+        }
+        let id = run_id
+            .parse::<i64>()
+            .map_err(|_| "运行标识无效。".to_owned())?;
+        let snapshot = snapshot_from(&inner.db)?;
+        let run = snapshot
+            .run
+            .filter(|run| run.id == run_id && run.status == "completed" && run.mode == "repair")
+            .ok_or("请刷新并复核当前候选。")?;
+        let directory = PathBuf::from(run.work_directory.ok_or("该候选没有可用的工作目录。")?);
+        let expected = self
+            .directory
+            .join("runs")
+            .join(format!("run-{id}"))
+            .join("checkout");
+        if directory != expected {
+            return Err("工作目录与当前运行的记录不符。".to_owned());
+        }
+        let mut candidate = run
+            .candidate
+            .filter(|candidate| {
+                candidate.verified
+                    && candidate.sha == sha
+                    && candidate.pr.is_none()
+                    && !candidate.publishing
+                    && candidate.checks.len() == 2
+                    && candidate.checks.iter().all(|check| check.exit_code == 0)
+            })
+            .ok_or("候选已变化、已发布或检查尚未通过，请重新核对。")?;
+        candidate.publishing = true;
+        candidate.publish_error = None;
+        let tx = inner.db.transaction().map_err(storage_error)?;
+        update_candidate(&tx, id, &candidate)?;
+        insert_event(
+            &tx,
+            id,
+            "publishing",
+            "已确认受测候选，正在核对 GitHub 草稿交付。",
+        )?;
+        let snapshot = snapshot_from(&tx)?;
+        tx.commit().map_err(storage_error)?;
+        inner.publishing = Some(id);
+        Ok((
+            PublishJob {
+                id,
+                directory,
+                candidate,
+            },
+            snapshot,
+        ))
+    }
+
+    pub fn finish_publish(
+        &self,
+        mut job: PublishJob,
+        result: Result<PullRequest, String>,
+    ) -> Result<(), String> {
+        let mut inner = self.lock()?;
+        inner.publishing = None;
+        job.candidate.publishing = false;
+        let (kind, message) = match result {
+            Ok(pr) => {
+                job.candidate.pr = Some(pr);
+                (
+                    "published",
+                    "GitHub 草稿 PR 已核对，候选 SHA 与检查记录一致。",
+                )
+            }
+            Err(error) => {
+                job.candidate.publish_error = Some(error);
+                ("publish_failed", "草稿 PR 尚未确认，请核对错误和远端状态。")
+            }
+        };
+        let tx = inner.db.transaction().map_err(storage_error)?;
+        update_candidate(&tx, job.id, &job.candidate)?;
+        insert_event(&tx, job.id, kind, message)?;
+        tx.commit().map_err(storage_error)
+    }
+}
+
+fn update_candidate(db: &Connection, id: i64, candidate: &Candidate) -> Result<(), String> {
+    let payload = serde_json::to_string(candidate).map_err(storage_error)?;
+    db.execute(
+        "UPDATE delivery SET candidate=?1 WHERE run_id=?2",
+        params![payload, id],
+    )
+    .map_err(storage_error)?;
+    Ok(())
 }
 
 fn mark_stop(inner: &mut Inner) -> Result<(), String> {
@@ -310,10 +483,12 @@ fn snapshot_from(db: &Connection) -> Result<Snapshot, String> {
 }
 
 fn latest_run(db: &Connection, task_id: &str) -> Result<Option<Run>, String> {
-    let row: Option<(i64, Run)> = db
+    let row: Option<(i64, Run, Option<String>)> = db
         .query_row(
-            "SELECT id,status,work_directory,baseline_sha,thread_id,turn_id,error
-         FROM run WHERE task_id=?1 ORDER BY id DESC LIMIT 1",
+            "SELECT run.id,status,work_directory,baseline_sha,thread_id,turn_id,error,
+                    coalesce(delivery.mode,'observe'),delivery.candidate
+             FROM run LEFT JOIN delivery ON delivery.run_id=run.id
+             WHERE task_id=?1 ORDER BY run.id DESC LIMIT 1",
             [task_id],
             |row| {
                 let id: i64 = row.get(0)?;
@@ -328,16 +503,24 @@ fn latest_run(db: &Connection, task_id: &str) -> Result<Option<Run>, String> {
                         thread_id: row.get(4)?,
                         turn_id: row.get(5)?,
                         error: row.get(6)?,
+                        mode: row.get(7)?,
+                        candidate: None,
                         events: Vec::new(),
                     },
+                    row.get(8)?,
                 ))
             },
         )
         .optional()
         .map_err(storage_error)?;
-    let Some((id, mut run)) = row else {
+    let Some((id, mut run, candidate)) = row else {
         return Ok(None);
     };
+    run.candidate = candidate
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(storage_error)?;
     let mut statement = db
         .prepare(
             "SELECT sequence,kind,message,created_at FROM event WHERE run_id=?1 ORDER BY sequence",
@@ -394,9 +577,9 @@ mod tests {
             1
         );
 
-        let (job, starting) = store.begin(&issue.task_id).unwrap();
+        let (job, starting) = store.begin(&issue.task_id, codex::Mode::Observe).unwrap();
         assert_eq!(starting.run.unwrap().status, "starting");
-        assert!(store.begin(&issue.task_id).is_err());
+        assert!(store.begin(&issue.task_id, codex::Mode::Observe).is_err());
         store
             .record(
                 job.id,

@@ -1,6 +1,6 @@
 # MyLoop
 
-MyLoop 是一个研发协同桌面产品的交互原型。它演示如何围绕一项任务跟进 Agent 运行、处理人工澄清、核对检查结果并准备草稿 PR。
+MyLoop 是一个研发协同桌面项目。仓库包含 R1 桌面试点和可在浏览器打开的交互原型。
 
 ## 运行 R1 桌面版
 
@@ -11,9 +11,11 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-导入预填的 GitHub Issue #1，再点击「启动 Codex」。应用匿名读取公开仓库的 Issue，从默认分支建立独立工作目录，并以 Codex App Server 的只读会话显示事件。可停止活动运行或刷新状态。任务、运行编号和事件保存在应用的本机数据目录。
+导入预填的 GitHub Issue #1，选择「只读运行」或「修复并检查」。应用从 `zhgqwx-del/my-loop` 的 `main` 建立独立工作目录。修复钮先验证固定基线可复现，再让 Codex 修改任务目录，随后提交候选并对同一 SHA 运行单文件同步和工作台回归检查。任务、运行事件及检查记录保存在本机数据目录。
 
-可选环境变量 `MYLOOP_CODEX_BIN` 指定 Codex 可执行文件的绝对路径，`MYLOOP_DATA_DIR` 指定独立的本机数据目录。桌面版按当前阶段运行只读观察。原型继续用于查看后续交付交互。
+候选检查通过后，展开草稿预览并核对候选 SHA、目标分支和回执，再确认发布。R1 使用已有 GitHub CLI 登录的 `zhgqwx-del` 账号，从候选分支向 `main` 创建草稿 PR。完成后在 GitHub 使用另一个有权限的账号复核。
+
+可选环境变量 `MYLOOP_CODEX_BIN` 和 `MYLOOP_NODE_BIN` 分别指定 Codex 和 Node.js 的绝对路径，`MYLOOP_DATA_DIR` 指定独立的本机数据目录。
 
 ### 构建本地 macOS 调试应用
 

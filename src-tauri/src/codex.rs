@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -11,6 +11,35 @@ pub struct RunOptions {
     pub executable: PathBuf,
     pub cwd: PathBuf,
     pub prompt: String,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Observe,
+    Repair,
+}
+
+impl Mode {
+    fn sandbox_name(self) -> &'static str {
+        match self {
+            Self::Observe => "read-only",
+            Self::Repair => "workspace-write",
+        }
+    }
+
+    fn sandbox_policy(self) -> Value {
+        match self {
+            Self::Observe => json!({"type": "readOnly", "networkAccess": false}),
+            Self::Repair => json!({
+                "type": "workspaceWrite",
+                "writableRoots": [],
+                "networkAccess": false,
+                "excludeTmpdirEnvVar": true,
+                "excludeSlashTmp": true,
+            }),
+        }
+    }
 }
 
 pub struct Event {
@@ -26,10 +55,21 @@ pub enum Outcome {
     Interrupted,
 }
 
+pub struct CheckOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 const INITIALIZE: i64 = 1;
 const START_THREAD: i64 = 2;
 const START_TURN: i64 = 3;
 const INTERRUPT_TURN: i64 = 4;
+const EXEC_CHECK: i64 = 5;
+const TERMINATE_CHECK: i64 = 6;
+const CHECK_PROCESS: &str = "myloop-r1-check";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const CHECK_OUTPUT_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -43,8 +83,37 @@ struct Server {
 }
 
 impl Server {
-    fn spawn(options: &RunOptions) -> Result<Self, String> {
-        let process = Command::new(&options.executable)
+    fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
+        // Keep platform paths for the local CLI and its account. Do not pass through
+        // the app's environment tokens, SSH agent socket, or cloud/runner settings.
+        let local_environment = [
+            "PATH",
+            "HOME",
+            "CODEX_HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "WINDIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
+        ];
+        let process = Command::new(executable)
+            .env_clear()
+            .envs(
+                local_environment
+                    .iter()
+                    .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+            )
             .args([
                 "app-server",
                 "--stdio",
@@ -59,9 +128,27 @@ impl Server {
                 "-c",
                 "mcp_servers={}",
                 "-c",
+                "sandbox_mode=\"read-only\"",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "sandbox_workspace_write.writable_roots=[]",
+                "-c",
+                "sandbox_workspace_write.network_access=false",
+                "-c",
+                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c",
                 "web_search=\"disabled\"",
                 "-c",
+                "allow_login_shell=false",
+                "-c",
                 "shell_environment_policy.inherit=\"core\"",
+                "-c",
+                "shell_environment_policy.experimental_use_profile=false",
+                "-c",
+                "shell_environment_policy.set={}",
                 "-c",
                 "memories.use_memories=false",
                 "-c",
@@ -69,7 +156,7 @@ impl Server {
                 "-c",
                 "analytics.enabled=false",
             ])
-            .current_dir(&options.cwd)
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -114,6 +201,22 @@ impl Server {
             })
             .map_err(|_| "无法启动 Codex 输出读取器。".to_string())?;
         Ok(server)
+    }
+
+    fn initialize(&mut self, stop: &AtomicBool) -> Result<bool, String> {
+        self.request(INITIALIZE, "initialize", json!({"clientInfo": {"name": "myloop", "title": "MyLoop", "version": env!("CARGO_PKG_VERSION")}}))?;
+        if self
+            .reply(
+                INITIALIZE,
+                stop,
+                "Codex 初始化失败，请确认本机 App Server 版本。",
+            )?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.send(json!({"method": "initialized"}))?;
+        Ok(true)
     }
 
     fn send(&mut self, message: Value) -> Result<(), String> {
@@ -179,7 +282,7 @@ impl Server {
                 json!({"id": id, "result": {"decision": "decline"}})
             }
             "execCommandApproval" | "applyPatchApproval" => {
-                json!({"id": id, "result": {"decision": {"denied": {"rejection": "MyLoop read-only mode"}}}})
+                json!({"id": id, "result": {"decision": {"denied": {"rejection": "MyLoop restricted mode"}}}})
             }
             "item/permissions/requestApproval" => {
                 json!({"id": id, "result": {"permissions": {}, "scope": "turn"}})
@@ -188,7 +291,7 @@ impl Server {
                 json!({"id": id, "result": {"action": "decline", "content": null}})
             }
             _ => {
-                json!({"id": id, "error": {"code": -32601, "message": "Unsupported in MyLoop read-only mode"}})
+                json!({"id": id, "error": {"code": -32601, "message": "Unsupported in MyLoop restricted mode"}})
             }
         };
         self.send(rejection)
@@ -237,14 +340,45 @@ fn report(
     });
 }
 
-fn verify_thread(result: &Value) -> Result<&str, String> {
+fn matches_workspace_path(value: &Value, cwd: &Path) -> bool {
+    value.as_str().map(Path::new).is_some_and(|path| {
+        path == cwd || (path.is_absolute() && path.canonicalize().is_ok_and(|actual| actual == cwd))
+    })
+}
+
+fn verify_thread<'a>(result: &'a Value, mode: Mode, cwd: &Path) -> Result<&'a str, String> {
+    let sandbox = &result["sandbox"];
     // Codex omits networkAccess when it has the schema's default false value.
-    let no_network = result["sandbox"]
+    let no_network = sandbox
         .get("networkAccess")
         .map_or(true, |value| value.as_bool() == Some(false));
-    if result["sandbox"]["type"] != "readOnly" || !no_network || result["approvalPolicy"] != "never"
-    {
-        return Err("Codex 未确认只读、禁止工具联网且不升级权限的设置，运行已停止。".to_string());
+    let verified_scope = match mode {
+        Mode::Observe => sandbox["type"] == "readOnly",
+        Mode::Repair => {
+            let cwd_only = sandbox.get("writableRoots").map_or(true, |roots| {
+                roots
+                    .as_array()
+                    .is_some_and(|roots| match roots.as_slice() {
+                        [] => true,
+                        [root] => matches_workspace_path(root, cwd),
+                        _ => false,
+                    })
+            });
+            sandbox["type"] == "workspaceWrite"
+                && matches_workspace_path(&result["cwd"], cwd)
+                && cwd_only
+                && sandbox["excludeTmpdirEnvVar"].as_bool() == Some(true)
+                && sandbox["excludeSlashTmp"].as_bool() == Some(true)
+        }
+    };
+    if !verified_scope || !no_network || result["approvalPolicy"] != "never" {
+        return Err(match mode {
+            Mode::Observe => "Codex 未确认只读、禁止工具联网且不升级权限的设置，运行已停止。",
+            Mode::Repair => {
+                "Codex 未确认仅可写任务目录、禁止工具联网且不升级权限的设置，修复已停止。"
+            }
+        }
+        .to_owned());
     }
     protocol_id(&result["thread"]["id"]).ok_or_else(|| "Codex 没有返回有效的线程标识。".to_string())
 }
@@ -257,11 +391,17 @@ pub fn run(
     if stop.load(Ordering::Acquire) {
         return Ok(Outcome::Interrupted);
     }
-    let cwd = options
-        .cwd
+    let directory = match options.mode {
+        Mode::Observe => options.cwd,
+        Mode::Repair => options
+            .cwd
+            .canonicalize()
+            .map_err(|_| "无法解析修复工作目录。")?,
+    };
+    let cwd = directory
         .to_str()
         .ok_or("Codex 工作目录需要有效的 UTF-8 路径。")?;
-    let mut server = Server::spawn(&options)?;
+    let mut server = Server::spawn(&options.executable, &directory)?;
     report(
         &mut emit,
         "server_started",
@@ -269,38 +409,32 @@ pub fn run(
         None,
         None,
     );
-    server.request(INITIALIZE, "initialize", json!({"clientInfo": {"name": "myloop", "title": "MyLoop", "version": env!("CARGO_PKG_VERSION")}}))?;
-    if server
-        .reply(
-            INITIALIZE,
-            &stop,
-            "Codex 初始化失败，请确认本机 App Server 版本。",
-        )?
-        .is_none()
-    {
+    if !server.initialize(&stop)? {
         return Ok(Outcome::Interrupted);
     }
-    server.send(json!({"method": "initialized"}))?;
     server.request(
         START_THREAD,
         "thread/start",
         json!({
-            "cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": true,
+            "cwd": cwd, "sandbox": options.mode.sandbox_name(), "approvalPolicy": "never", "ephemeral": true,
         }),
     )?;
     let Some(result) = server.reply(
         START_THREAD,
         &stop,
-        "Codex 无法启动只读线程，请检查本机配置和目录访问权限。",
+        "Codex 无法以指定权限启动线程，请检查本机配置和目录访问权限。",
     )?
     else {
         return Ok(Outcome::Interrupted);
     };
-    let thread_id = verify_thread(&result)?;
+    let thread_id = verify_thread(&result, options.mode, &directory)?;
     report(
         &mut emit,
         "thread_started",
-        "已建立只读 Codex 线程。",
+        match options.mode {
+            Mode::Observe => "已建立只读 Codex 线程。",
+            Mode::Repair => "已建立仅可写任务目录的 Codex 线程。",
+        },
         Some(thread_id),
         None,
     );
@@ -314,10 +448,105 @@ pub fn run(
             "threadId": thread_id,
             "input": [{"type": "text", "text": options.prompt}],
             "approvalPolicy": "never",
-            "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
+            "cwd": cwd,
+            "sandboxPolicy": options.mode.sandbox_policy(),
         }),
     )?;
     run_turn(&mut server, thread_id, &stop, &mut emit)
+}
+
+pub fn run_check(
+    executable: PathBuf,
+    cwd: PathBuf,
+    argv: Vec<String>,
+    stop: Arc<AtomicBool>,
+) -> Result<CheckOutput, String> {
+    if stop.load(Ordering::Acquire) {
+        return Err("回归检查已取消。".to_owned());
+    }
+    if argv.first().is_none_or(String::is_empty) {
+        return Err("没有配置回归检查命令。".to_owned());
+    }
+    let directory = cwd.to_str().ok_or("回归检查目录需要有效的 UTF-8 路径。")?;
+    let mut server = Server::spawn(&executable, &cwd)?;
+    if !server.initialize(&stop)? || stop.load(Ordering::Acquire) {
+        return Err("回归检查已取消。".to_owned());
+    }
+    server.request(
+        EXEC_CHECK,
+        "command/exec",
+        json!({
+            "command": argv,
+            "cwd": directory,
+            "processId": CHECK_PROCESS,
+            "timeoutMs": CHECK_TIMEOUT.as_millis() as u64,
+            "outputBytesCap": CHECK_OUTPUT_BYTES,
+            "sandboxPolicy": Mode::Observe.sandbox_policy(),
+        }),
+    )?;
+
+    let deadline = Instant::now() + CHECK_TIMEOUT + INTERRUPT_TIMEOUT;
+    let failure = loop {
+        if stop.load(Ordering::Acquire) {
+            break "回归检查已取消。";
+        }
+        if Instant::now() >= deadline {
+            break "等待回归检查回执超时。";
+        }
+        let Some(message) = server.receive()? else {
+            continue;
+        };
+        if let Some(method) = message["method"].as_str() {
+            if let Some(id) = message.get("id") {
+                server.deny(id, method)?;
+                break "回归检查发起了不支持的交互请求。";
+            }
+            continue;
+        }
+        if message["id"].as_i64() == Some(EXEC_CHECK) {
+            return parse_check_output(&message["result"]);
+        }
+    };
+
+    // A cancellation can race command exit. Give the server time to deliver
+    // the original response before letting Drop close and reap the process.
+    if server
+        .request(
+            TERMINATE_CHECK,
+            "command/exec/terminate",
+            json!({"processId": CHECK_PROCESS}),
+        )
+        .is_ok()
+    {
+        let deadline = Instant::now() + INTERRUPT_TIMEOUT;
+        while Instant::now() < deadline {
+            match server.receive() {
+                Ok(Some(message)) if message["id"].as_i64() == Some(EXEC_CHECK) => break,
+                Err(_) => break,
+                _ => (),
+            }
+        }
+    }
+    Err(failure.to_owned())
+}
+
+fn parse_check_output(result: &Value) -> Result<CheckOutput, String> {
+    let exit_code = result["exitCode"]
+        .as_i64()
+        .and_then(|code| i32::try_from(code).ok());
+    let stdout = result["stdout"].as_str();
+    let stderr = result["stderr"].as_str();
+    let (Some(exit_code), Some(stdout), Some(stderr)) = (exit_code, stdout, stderr) else {
+        return Err("Codex 未返回有效的回归检查回执。".to_owned());
+    };
+    if stdout.len() > CHECK_OUTPUT_BYTES || stderr.len() > CHECK_OUTPUT_BYTES {
+        return Err("回归检查结果超过输出上限。".to_owned());
+    }
+    Ok(CheckOutput {
+        exit_code,
+        stdout: stdout.to_owned(),
+        stderr: stderr.to_owned(),
+    })
 }
 
 fn run_turn(
@@ -409,7 +638,7 @@ fn run_turn(
                     interrupt_deadline.get_or_insert_with(|| Instant::now() + INTERRUPT_TIMEOUT);
                     (
                         "input_unsupported",
-                        "Codex 请求了当前只读运行不支持的输入，将中断本轮。",
+                        "Codex 请求了当前运行不支持的输入，将中断本轮。",
                     )
                 }
             };
@@ -520,19 +749,56 @@ mod tests {
 
     #[test]
     fn accepts_only_verified_read_only_threads() {
+        let cwd = Path::new("/checkout");
         let mut reply = json!({
             "sandbox": {"type": "readOnly"},
             "approvalPolicy": "never",
             "thread": {"id": "thread-1"},
         });
-        assert_eq!(verify_thread(&reply).unwrap(), "thread-1");
+        assert_eq!(
+            verify_thread(&reply, Mode::Observe, cwd).unwrap(),
+            "thread-1"
+        );
         reply["sandbox"]["networkAccess"] = json!(true);
-        assert!(verify_thread(&reply).is_err());
+        assert!(verify_thread(&reply, Mode::Observe, cwd).is_err());
         reply["sandbox"]["networkAccess"] = json!(false);
         reply["approvalPolicy"] = json!("on-request");
-        assert!(verify_thread(&reply).is_err());
+        assert!(verify_thread(&reply, Mode::Observe, cwd).is_err());
         reply["approvalPolicy"] = json!("never");
         reply["sandbox"]["type"] = json!("workspaceWrite");
-        assert!(verify_thread(&reply).is_err());
+        assert!(verify_thread(&reply, Mode::Observe, cwd).is_err());
+    }
+
+    #[test]
+    fn repair_scope_excludes_other_paths_network_and_temp() {
+        let cwd = Path::new("/checkout");
+        let reply = json!({
+            "sandbox": Mode::Repair.sandbox_policy(),
+            "cwd": "/checkout",
+            "approvalPolicy": "never",
+            "thread": {"id": "thread-1"},
+        });
+        assert_eq!(
+            verify_thread(&reply, Mode::Repair, cwd).unwrap(),
+            "thread-1"
+        );
+        let mut reported_root = reply.clone();
+        reported_root["sandbox"]["writableRoots"] = json!(["/checkout"]);
+        assert!(verify_thread(&reported_root, Mode::Repair, cwd).is_ok());
+        for (key, value) in [
+            ("type", json!("readOnly")),
+            ("writableRoots", json!(["/outside"])),
+            ("writableRoots", json!(["/checkout", "/outside"])),
+            ("networkAccess", json!(true)),
+            ("excludeTmpdirEnvVar", json!(false)),
+            ("excludeSlashTmp", Value::Null),
+        ] {
+            let mut unexpected = reply.clone();
+            unexpected["sandbox"][key] = value;
+            assert!(verify_thread(&unexpected, Mode::Repair, cwd).is_err());
+        }
+        let mut unexpected = reply;
+        unexpected["cwd"] = json!("/outside");
+        assert!(verify_thread(&unexpected, Mode::Repair, cwd).is_err());
     }
 }

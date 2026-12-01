@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import CandidatePanel, { type Candidate } from './CandidatePanel';
 
-const pilotIssueUrl = 'https://github.com/zhgqwx-del/my-loop/issues/1';
+const pilotRepository = 'zhgqwx-del/my-loop';
+const pilotIssueUrl = `https://github.com/${pilotRepository}/issues/1`;
 
 type Issue = {
   taskId: string;
@@ -16,7 +18,7 @@ type Issue = {
   updatedAt: string | number;
 };
 
-type RunStatus = 'starting' | 'running' | 'stopping' | 'completed' | 'failed' | 'interrupted';
+type RunStatus = 'starting' | 'running' | 'checking' | 'stopping' | 'completed' | 'failed' | 'interrupted';
 
 type RunEvent = {
   sequence: number;
@@ -28,6 +30,7 @@ type RunEvent = {
 type Run = {
   id: string;
   taskId: string;
+  mode?: 'observe' | 'repair';
   status: RunStatus;
   workDirectory?: string | null;
   baselineSha?: string | null;
@@ -35,14 +38,16 @@ type Run = {
   turnId?: string | null;
   error?: string | null;
   events: RunEvent[];
+  candidate?: Candidate | null;
 };
 
 type Snapshot = { issue: Issue | null; run: Run | null };
-type Operation = 'import_issue' | 'start_run' | 'stop_run';
+type Operation = 'import_issue' | 'start_run' | 'start_repair' | 'stop_run' | 'publish_candidate';
 
 const statusLabels: Record<RunStatus, string> = {
   starting: '启动中',
   running: '运行中',
+  checking: '检查中',
   stopping: '停止中',
   completed: '执行完成',
   failed: '执行失败',
@@ -52,7 +57,9 @@ const statusLabels: Record<RunStatus, string> = {
 const errorLabels: Record<Operation, string> = {
   import_issue: '无法导入工单',
   start_run: '无法启动 Codex',
+  start_repair: '无法启动修复',
   stop_run: '无法停止运行',
+  publish_candidate: '无法发布草稿 PR',
 };
 
 const eventLabels: Partial<Record<string, string>> = {
@@ -62,6 +69,13 @@ const eventLabels: Partial<Record<string, string>> = {
   thread_started: '会话建立',
   turn_started: '轮次开始',
   agent_activity: 'Codex 进展',
+  checking: '候选检查',
+  check_started: '检查开始',
+  check_completed: '检查结束',
+  candidate_ready: '候选就绪',
+  publish_started: '发布请求',
+  publish_completed: '发布完成',
+  publish_failed: '发布异常',
   tool_started: '本地命令',
   tool_completed: '命令结束',
   approval_denied: '权限决定',
@@ -267,10 +281,16 @@ export default function App() {
 
   const issue = snapshot?.issue;
   const run = snapshot?.run;
+  const candidate = run?.candidate;
   const loading = !snapshot && !readError;
-  const controlsDisabled = !snapshot || Boolean(readError) || pending !== null;
-  const canStop = run?.status === 'starting' || run?.status === 'running';
+  const publishing = Boolean(candidate?.publishing) || pending === 'publish_candidate';
+  const controlsDisabled = !snapshot || Boolean(readError) || pending !== null || publishing;
+  const canStop = run?.status === 'starting' || run?.status === 'running' || run?.status === 'checking';
   const hasActiveRun = canStop || run?.status === 'stopping';
+  const isPilotIssue = issue?.number === 1 && issue.repository.toLowerCase() === pilotRepository;
+  const canPublish = !controlsDisabled && Boolean(
+    issue && run?.taskId === issue.taskId && run.status === 'completed' && candidate?.verified && !candidate.pr,
+  );
 
   function importIssue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -285,6 +305,11 @@ export default function App() {
     void readSnapshot();
   }
 
+  function publishCandidate(sha: string) {
+    if (!canPublish || !run || run.candidate?.sha !== sha) return;
+    void perform('publish_candidate', { runId: run.id, candidateSha: sha });
+  }
+
   return (
     <div className="app-shell">
       <a className="skip-link" href="#workbench">跳到工作台</a>
@@ -293,11 +318,12 @@ export default function App() {
         <nav className="sidebar-nav" aria-label="工作台导航">
           <a href="#issue">GitHub 工单</a>
           <a href="#session">Codex 运行</a>
+          {candidate && <a href="#candidate">修复候选</a>}
         </nav>
       </aside>
       <div className="app-content">
         <header className="topbar">
-          <span className="topbar-repository">zhgqwx-del/my-loop</span>
+          <span className="topbar-repository">{pilotRepository}</span>
           <button className="button button-secondary" type="button" onClick={refreshManually}>刷新状态</button>
         </header>
         <main id="workbench" className="workbench">
@@ -339,41 +365,66 @@ export default function App() {
                 </p>
               )}
             </section>
-            <section className="card session-card" id="session" aria-labelledby="session-title">
-              <div className="card-heading session-heading">
-                <div className="section-title">
-                  <h2 id="session-title">Codex 只读运行</h2>
-                  <span className={`status-pill ${run ? `status-${run.status}` : ''}`} role="status">
-                    {run ? statusLabels[run.status] : loading ? '读取中' : readError ? '状态未知' : '未启动'}
-                  </span>
+            <div className="run-column">
+              <section className="card session-card" id="session" aria-labelledby="session-title">
+                <div className="card-heading session-heading">
+                  <div className="section-title">
+                    <h2 id="session-title">{run?.mode === 'repair' ? 'Codex 修复运行' : run ? 'Codex 只读运行' : 'Codex 运行'}</h2>
+                    <span className={`status-pill ${run ? `status-${run.status}` : ''}`} role="status">
+                      {run ? statusLabels[run.status] : loading ? '读取中' : readError ? '状态未知' : '未启动'}
+                    </span>
+                  </div>
+                  {hasActiveRun ? (
+                    <button
+                      className="button button-secondary"
+                      type="button"
+                      disabled={controlsDisabled || !canStop}
+                      onClick={() => run && void perform('stop_run', { runId: run.id })}
+                    >
+                      {pending === 'stop_run' || run?.status === 'stopping' ? '停止中…' : '停止运行'}
+                    </button>
+                  ) : (
+                    <div className="button-group">
+                      <button
+                        className="button button-secondary"
+                        type="button"
+                        disabled={controlsDisabled || !issue}
+                        onClick={() => issue && void perform('start_run', { taskId: issue.taskId })}
+                      >
+                        {pending === 'start_run' ? '启动中…' : '只读运行'}
+                      </button>
+                      <button
+                        className="button button-primary"
+                        type="button"
+                        disabled={controlsDisabled || !isPilotIssue}
+                        onClick={() => issue && void perform('start_repair', { taskId: issue.taskId })}
+                      >
+                        {pending === 'start_repair' ? '启动修复…' : '修复并检查'}
+                      </button>
+                    </div>
+                  )}
                 </div>
-                {hasActiveRun ? (
-                  <button
-                    className="button button-secondary"
-                    type="button"
-                    disabled={controlsDisabled || !canStop}
-                    onClick={() => run && void perform('stop_run', { runId: run.id })}
-                  >
-                    {pending === 'stop_run' || run?.status === 'stopping' ? '停止中…' : '停止运行'}
-                  </button>
-                ) : (
-                  <button
-                    className="button button-primary"
-                    type="button"
-                    disabled={controlsDisabled || !issue}
-                    onClick={() => issue && void perform('start_run', { taskId: issue.taskId })}
-                  >
-                    {pending === 'start_run' ? '启动中…' : '启动 Codex'}
-                  </button>
+                {isPilotIssue && (
+                  <p className="run-scope">修复只在独立工作目录修改代码并运行检查。</p>
                 )}
-              </div>
-              {run ? <RunDetails run={run} /> : (
-                <p className="empty muted">
-                  {loading ? '正在读取运行状态…' : readError ? '暂时无法读取运行状态。' :
-                    issue ? '启动 Codex 后，这里会显示实际运行事件。' : '先导入 GitHub 工单，再启动运行。'}
-                </p>
+                {run ? <RunDetails run={run} /> : (
+                  <p className="empty muted">
+                    {loading ? '正在读取运行状态…' : readError ? '暂时无法读取运行状态。' :
+                      issue ? '启动 Codex 后，这里会显示实际运行事件。' : '先导入 GitHub 工单，再启动运行。'}
+                  </p>
+                )}
+              </section>
+              {run && candidate && (
+                <CandidatePanel
+                  key={run.id}
+                  candidate={candidate}
+                  repository={issue?.repository}
+                  canPublish={canPublish}
+                  publishing={publishing}
+                  onPublish={publishCandidate}
+                />
               )}
-            </section>
+            </div>
           </div>
         </main>
       </div>

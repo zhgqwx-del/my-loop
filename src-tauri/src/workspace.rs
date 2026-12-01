@@ -106,7 +106,7 @@ pub fn prepare(job: &Job) -> Result<Option<Prepared>, String> {
     }))
 }
 
-fn git() -> Command {
+pub(crate) fn git() -> Command {
     let mut command = Command::new("git");
     command
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -118,10 +118,14 @@ fn git() -> Command {
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
             "credential.helper=",
+            "-c",
+            "core.hooksPath=/dev/null",
             "-c",
             "http.lowSpeedLimit=1",
             "-c",
