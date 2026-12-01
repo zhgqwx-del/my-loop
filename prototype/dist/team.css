@@ -1,0 +1,46 @@
+.ml-team-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 335px), 1fr)); gap: 16px; align-items: start; }
+.ml-team-card, .ml-team-empty { padding: 19px; min-width: 0; }
+.ml-team-card-header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 11px; }
+.ml-team-card-title h2, .ml-team-empty h2 { font-size: 1.085rem; line-height: 1.35; letter-spacing: -.025em; overflow-wrap: anywhere; }
+.ml-team-card-title p, .ml-team-empty p { margin-top: 3px; color: var(--muted); font-size: .875rem; line-height: 1.5; }
+.ml-team-card-header .badge { align-self: start; }
+.ml-team-details { display: grid; grid-template-columns: minmax(0, .85fr) repeat(2, minmax(0, 1fr)); gap: 11px; margin: 15px 0; padding: 13px 0; border-block: 1px solid #e6ede8; }
+.ml-team-details dt { color: var(--muted); font-size: .785rem; line-height: 1.4; }
+.ml-team-details dd { margin: 3px 0 0; font-size: .9rem; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; }
+.ml-team-scope-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 6px 10px; flex-wrap: wrap; }
+.ml-team-scope h3 { font-size: .89rem; }
+.ml-team-scope small { color: var(--muted); font-size: .79rem; }
+.ml-team-scope ul { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 8px 0 0; list-style: none; }
+.ml-team-scope li { max-width: 100%; padding: 4px 6px; border: 1px solid #dee9e0; border-radius: 6px; color: #315649; background: #f4f8f5; }
+.ml-team-scope code, .ml-team-repo-option code { white-space: normal; overflow-wrap: anywhere; }
+.ml-team-scope li.ml-team-repos-empty { padding: 0; border: none; background: transparent; color: var(--muted); font-size: .85rem; }
+.ml-team-instructions { margin-top: 12px; padding-top: 10px; border-top: 1px solid #e6ede8; }
+.ml-team-instructions summary { width: fit-content; cursor: pointer; color: var(--accent-strong); font-size: .85rem; font-weight: 690; }
+.ml-team-instructions p { margin-top: 7px; color: var(--muted); font-size: .86rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ml-team-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+.ml-team-card-actions .btn { min-height: 37px; font-size: .86rem; }
+.ml-team-empty { max-width: 670px; }
+.ml-team-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
+.ml-team-form-grid .form-label { position: relative; margin-top: 0; min-width: 0; }
+.ml-team-form-full { grid-column: 1 / -1; }
+.ml-team-form select { min-width: 0; min-height: 39px; padding: 8px 9px; border: 1px solid #c9dacf; border-radius: 8px; color: var(--ink); background: #fff; }
+.ml-team-form-optional { position: absolute; right: 0; top: 2px; color: var(--muted); font-size: .75rem; font-weight: 500; }
+.ml-team-repo-field { min-width: 0; margin: 12px 0 0; padding: 8px 11px 10px; border: 1px solid var(--line); border-radius: 9px; }
+.ml-team-repo-field legend { padding-inline: 4px; font-size: .9rem; font-weight: 700; }
+.ml-team-repo-field p { margin-bottom: 7px; font-size: .83rem; }
+.ml-team-repo-options { display: flex; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: .83rem; }
+.ml-team-repo-option { display: flex; gap: 6px; align-items: center; min-height: 35px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
+.ml-team-repo-option:has(input:checked) { border-color: #b9d9c8; color: var(--accent-strong); background: var(--accent-soft); }
+.ml-team-repo-option input { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+@media (max-width: 650px) {
+  .ml-team-grid { gap: 11px; }
+  .ml-team-card, .ml-team-empty { padding: 14px; }
+  .ml-team-card-header { gap: 8px; }
+  .ml-team-card-header .tile-icon { width: 35px; height: 35px; }
+  .ml-team-card-actions .btn { min-height: 42px; }
+  .ml-team-form .form-label input, .ml-team-form select, .ml-team-form textarea { font-size: 16px; }
+}
+@media (max-width: 370px) {
+  .ml-team-form-grid { grid-template-columns: 1fr; }
+  .ml-team-details { gap: 7px; }
+}

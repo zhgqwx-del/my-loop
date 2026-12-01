@@ -1,0 +1,60 @@
+window.myLoopDemo = {
+  roles: { product: '产品', developer: '研发', qa: '测试', ops: '运维', owner: '项目负责人', viewer: '观察者' },
+  agents: [
+    { id: 'capacity-agent', name: '名额服务研发', kind: 'implementation', executor: 'OpenCode', model: '项目默认', skill: '示例实现检查', repos: ['quota-sample'], instructions: '依据共同契约实现批量名额接口，验证零下限和旧接口兼容。', available: true },
+    { id: 'campaign-agent', name: '活动服务研发', kind: 'implementation', executor: 'OpenCode', model: '项目默认', skill: '示例实现检查', repos: ['events-sample'], instructions: '按共同契约聚合名额，先筛选再计数和分页。', available: true },
+    { id: 'frontend-agent', name: '前端交付 Agent', kind: 'implementation', executor: 'Codex', model: '项目默认', skill: '浏览器回归', repos: ['event-web-sample'], instructions: '实现可报名筛选和剩余名额列，保留已提交的查询条件。', available: true },
+    { id: 'review-agent', name: '跨仓评审 Agent', kind: 'review', executor: 'Codex', model: '项目默认', skill: '示例独立评审', repos: ['quota-sample', 'events-sample', 'event-web-sample'], instructions: '只读核对三仓差异、共同规格和兼容边界，指出需要返工的节点。', available: true },
+  ],
+  status: {
+    qa: ['待测试确认', 'warning'], ops: ['待环境审批', 'warning'], stale: ['证据已过期', 'danger'],
+    rerun: ['复验中', 'blue'], done: ['已批准验证', 'green'], returned: ['已退回', 'danger'],
+    spec: ['待规格确认', 'warning'], queued: ['待执行', 'neutral'], running: ['运行中', 'blue'],
+    draft: ['草稿 PR', 'green'], triage: ['待分诊', 'warning'], accepted: ['已受理', 'blue'],
+    duplicate: ['已归并', 'neutral'], offline: ['等待执行机', 'neutral'], paused: ['已暂停', 'neutral'],
+  },
+  tasks: [
+    { id: 'FEAT-301', title: '活动列表显示剩余名额', category: '跨仓需求', source: 'GitHub Issue', ref: '#301', sourceRepo: 'event-web-sample', repo: '活动平台 · 3 个仓库', stage: 'qa', rev: 3, evidence: 3, agent: 'OpenCode + Codex', age: '10 分钟前' },
+    { id: 'BUG-128', title: '切换筛选后分页空白', category: '功能缺陷', source: 'GitHub Issue', ref: '#128', repo: 'event-web-sample', stage: 'queued', agent: 'Codex', age: '32 分钟前' },
+    { id: 'REG-017', title: '夜间回归发现活动列表异常', category: '回归候选', source: '夜间回归', ref: '演示检查 #17', repo: 'event-web-sample', stage: 'triage', agent: '待分派', age: '今天 02:14' },
+    { id: 'DOC-054', title: '更新活动服务的交接说明', category: '维护任务', source: '飞书群聊', ref: '示例工作区', repo: 'events-sample', stage: 'offline', agent: 'OpenCode', age: '今天 09:20' },
+  ],
+  repos: [
+    { name: 'quota-sample', description: '名额服务', sha: 'demo001', pr: '#101' },
+    { name: 'events-sample', description: '活动聚合', sha: 'demo002', pr: '#102' },
+    { name: 'event-web-sample', description: '运营前端', sha: 'demo003', pr: '#103' },
+  ],
+  evidence: [
+    { id: 'AC01', name: '批量名额、零下限及旧接口', type: 'HTTP', expect: '批量读取 DEMO-01 至 DEMO-04，超额预订显示为 0，旧单活动接口保持原字段。', actual: 'remaining 分别为 0、9、4、1。旧接口 DEMO-02 返回 capacity: 12、reserved: 3。' },
+    { id: 'AC02', name: '聚合活动和名额的示例检查', type: 'HTTP', expect: '活动服务调用名额服务并返回名额与可报名状态。', actual: '四条活动均展示名额，只有 ACTIVE 且余量大于零的 DEMO-02 可报名。' },
+    { id: 'AC03', name: '先过滤再分页，计数一致', type: 'HTTP', expect: '可报名筛选先于分页，两个页码下 total 一致。', actual: '第一页 DEMO-02，total = 1。第二页为空，total = 1。' },
+    { id: 'AC04', name: '组合筛选条件取交集', type: 'HTTP', expect: '关键词、状态、可报名同时满足才返回。', actual: '春季返回 DEMO-02，夏季无结果。' },
+    { id: 'AC05', name: '默认列表保持旧调用兼容', type: 'HTTP', expect: '旧用户无需启用聚合字段，未认证请求拒绝。', actual: '默认路径保持原字段与计数，未认证返回 401。' },
+    { id: 'AC06', name: '租户隔离和新参数校验', type: 'HTTP', expect: '当前租户只看到自己的数据，无效参数被拒绝。', actual: '示例租户只看到自己的记录，跨租户与无效筛选请求均被拒绝。' },
+    { id: 'AC07', name: '名额服务离线时受控降级', type: 'HTTP', expect: '新路径明确报错，旧路径正常查询。', actual: '新路径返回受控 503，旧路径返回 200。' },
+    { id: 'AC08', name: '活动列表界面及翻页行为', type: 'Chromium', expect: '显示名额，选可报名后点查询，翻页沿用已提交条件。', actual: '验收覆盖名额列、查询、空态、翻页及恢复。可报名首屏只显示 DEMO-02。' },
+  ],
+  rules: [
+    { id: 'issues', target: 'BUG-128', title: '接收已授权 GitHub Issue', detail: '监听 event-web-sample 的 myloop-ready 标记，按工单去重。', cadence: '事件 + 每 30 分钟补查', last: '今天 10:08 · 已找到 BUG-128' },
+    { id: 'regression', target: 'REG-017', title: '夜间功能回归', detail: '检查已登记的列表、筛选和分页行为，新失败进入分诊。', cadence: '每天 02:00', last: '今天 02:14 · 发现 REG-017' },
+    { id: 'im', target: 'DOC-054', title: '接收飞书群 @', detail: '示例工作区群，限授予项目发起权限的成员。', cadence: '群聊事件', last: '今天 09:20 · 已关联 DOC-054' },
+  ],
+  reporting: {
+    name: '运营报表', sample: '#214', sampleRepo: 'report-sample', workflowLabel: '单仓交付',
+    repos: [{ name: 'report-sample', description: '报表与导出前端' }],
+    agents: [{ id: 'report-agent', name: '报表实现 Agent', kind: 'implementation', executor: 'Codex', model: '项目默认', skill: '示例实现检查', repos: ['report-sample'], instructions: '只处理报表导出。先复现文件名不包含日期，再检查文件内容与命名。', available: true }],
+    tasks: [{ id: 'REPORT-214', title: '报表导出文件名缺少日期', category: '单仓缺陷', source: 'GitHub Issue', ref: '#214', repo: 'report-sample', stage: 'queued', agent: 'Codex', age: '今天 10:40', requirement: '导出 CSV 时在文件名末尾添加导出日期，沿用现有报表内容与列顺序。', proof: '修复前下载「运营报表.csv」。新回执确认导出「运营报表-2026-01-15.csv」，原有列与内容保持一致。' }],
+    rules: [],
+  },
+  internal: {
+    name: '内部工具', sample: '#57', sampleRepo: 'console-sample', workflowLabel: '单仓交付',
+    repos: [
+      { name: 'console-sample', description: '内部工单管理前端', provider: 'GitLab', host: 'gitlab.example' },
+      { name: 'guide-sample', description: '内部工具使用说明' },
+    ],
+    agents: [{ id: 'ops-agent', name: '工具实现 Agent', kind: 'implementation', executor: 'OpenCode', model: '项目默认', skill: '示例实现检查', repos: ['console-sample'], instructions: '在指定仓库复现排序问题，保留排序规则与项目检查结果。', available: true }],
+    tasks: [{ id: 'TOOL-57', title: '同优先级工单的排序不一致', category: '单仓缺陷', source: 'GitLab Issue', ref: '#57', repo: 'console-sample', stage: 'queued', agent: 'OpenCode', age: '今天 11:10', requirement: '工单优先级相同时，按更新时间从新到旧排列。不同优先级的现有顺序保持一致。', proof: '复现后补充相同优先级排序用例，确认按更新时间倒序，现有优先级排序用例仍通过。' }],
+    channels: { 钉钉: '待验证' },
+    rules: [],
+  },
+};
