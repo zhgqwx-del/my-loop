@@ -26,12 +26,13 @@ type CandidatePanelProps = {
   candidate: Candidate;
   repository?: string;
   canPublish: boolean;
+  canReconcile: boolean;
   publishing: boolean;
   onPublish: (sha: string) => void;
 };
 
 export default function CandidatePanel({
-  candidate, repository, canPublish, publishing, onPublish,
+  candidate, repository, canPublish, canReconcile, publishing, onPublish,
 }: CandidatePanelProps) {
   const [confirmationSha, setConfirmationSha] = useState<string | null>(null);
   const confirmation = useRef<HTMLDivElement>(null);
@@ -120,6 +121,16 @@ export default function CandidatePanel({
               onFocus={(event) => event.currentTarget.select()}
             />
             <p className="pr-head"><span>PR 提交</span> <code>{candidate.pr.headSha}</code></p>
+            <div className="button-group">
+              <button
+                className="button button-secondary"
+                type="button"
+                disabled={!canReconcile}
+                onClick={() => onPublish(candidate.sha)}
+              >
+                {publishing ? '核对中…' : candidate.pr.draft ? '核对已有草稿' : '核对已有 PR'}
+              </button>
+            </div>
           </div>
         ) : confirmationSha ? (
           <div ref={confirmation} className="publication-confirmation" tabIndex={-1}>

@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import CandidatePanel, { type Candidate } from './CandidatePanel';
 
 const pilotRepository = 'zhgqwx-del/my-loop';
-const pilotIssueUrl = `https://github.com/${pilotRepository}/issues/1`;
 
 type Issue = {
   taskId: string;
@@ -19,6 +18,9 @@ type Issue = {
 };
 
 type RunStatus = 'starting' | 'running' | 'checking' | 'stopping' | 'completed' | 'failed' | 'interrupted';
+type CheckProfile = 'workbench' | 'session-history';
+type GuidanceStatus = 'pending' | 'accepted' | 'deferred' | 'carried';
+type Guidance = { id: number; text: string; status: GuidanceStatus };
 
 type RunEvent = {
   sequence: number;
@@ -36,13 +38,25 @@ type Run = {
   baselineSha?: string | null;
   threadId?: string | null;
   turnId?: string | null;
+  resumedFrom?: string | null;
+  issueMatches?: boolean;
+  retainsDelivery?: boolean;
   error?: string | null;
   events: RunEvent[];
+  guidance?: Guidance[];
   candidate?: Candidate | null;
 };
 
 type Snapshot = { issue: Issue | null; run: Run | null };
-type Operation = 'import_issue' | 'start_run' | 'start_repair' | 'stop_run' | 'publish_candidate';
+type Operation =
+  'import_issue' | 'start_run' | 'start_repair' | 'stop_run' | 'send_guidance' | 'retry_run' | 'publish_candidate';
+
+const guidanceLabels: Record<GuidanceStatus, string> = {
+  pending: '待接收',
+  accepted: '已接收',
+  deferred: '未确认',
+  carried: '已带入本轮',
+};
 
 const statusLabels: Record<RunStatus, string> = {
   starting: '启动中',
@@ -59,20 +73,31 @@ const errorLabels: Record<Operation, string> = {
   start_run: '无法启动 Codex',
   start_repair: '无法启动修复',
   stop_run: '无法停止运行',
+  send_guidance: '无法提交补充说明',
+  retry_run: '无法重新尝试',
   publish_candidate: '无法发布草稿 PR',
 };
 
 const eventLabels: Partial<Record<string, string>> = {
   starting: '启动请求',
   workspace: '工作目录',
+  baseline_check: '基线复现',
+  resumed: '重新尝试',
   server_started: '执行器启动',
   thread_started: '会话建立',
   turn_started: '轮次开始',
   agent_activity: 'Codex 进展',
+  guidance_pending: '补充待接收',
+  guidance_acknowledged: '补充已接收',
+  guidance_deferred: '补充未确认',
   checking: '候选检查',
   check_started: '检查开始',
   check_completed: '检查结束',
   candidate_ready: '候选就绪',
+  verified: '候选通过',
+  publishing: '正在发布',
+  published: '草稿已确认',
+  reconciled: '草稿已核对',
   publish_started: '发布请求',
   publish_completed: '发布完成',
   publish_failed: '发布异常',
@@ -186,14 +211,78 @@ function RunDetails({ run }: { run: Run }) {
   );
 }
 
+function GuidancePanel({
+  run, canSend, sending, send,
+}: {
+  run: Run;
+  canSend: boolean;
+  sending: boolean;
+  send: (text: string) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState('');
+  const canShowInput = run.status === 'starting' || run.status === 'running';
+  const guidance = run.guidance ?? [];
+  const text = draft.trim();
+  const draftTooLong = Array.from(text).length > 500;
+  if (!canShowInput && !guidance.length && !run.resumedFrom) return null;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!text || draftTooLong || !canSend) return;
+    if (await send(text)) setDraft((current) => current === draft ? '' : current);
+  }
+
+  return (
+    <section className="guidance-section" aria-labelledby="guidance-title">
+      <h3 id="guidance-title">补充说明</h3>
+      {run.resumedFrom && <p className="muted">本次尝试带入运行 <code>{run.resumedFrom}</code> 的上下文。</p>}
+      {guidance.length > 0 && (
+        <ol className="guidance-list">
+          {guidance.map((item) => (
+            <li key={item.id}>
+              <span className={`status-pill ${item.status === 'accepted' || item.status === 'carried' ? 'status-completed' : ''}`}>
+                {guidanceLabels[item.status]}
+              </span>
+              <p>{item.text}</p>
+            </li>
+          ))}
+        </ol>
+      )}
+      {canShowInput && (
+        <form className="guidance-form" onSubmit={submit}>
+          <label htmlFor="guidance-draft">给本次运行的补充</label>
+          <textarea
+            id="guidance-draft"
+            rows={2}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            disabled={!canSend && !sending}
+            aria-describedby="guidance-length"
+          />
+          <p className={draftTooLong ? 'guidance-error' : 'muted'} id="guidance-length">
+            {draftTooLong ? '请将补充说明缩短至 500 字以内。' : '每条补充最多 500 字。'}
+          </p>
+          <button className="button button-secondary" type="submit" disabled={!canSend || !text || draftTooLong}>
+            {sending ? '提交中…' : '提交补充说明'}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [issueUrl, setIssueUrl] = useState(pilotIssueUrl);
+  const [issueUrl, setIssueUrl] = useState<string | null>(null);
   const [pending, setPending] = useState<Operation | null>(null);
+  const [checkProfile, setCheckProfile] = useState<CheckProfile | ''>('');
   const [actionError, setActionError] = useState('');
   const [readError, setReadError] = useState('');
   const [listenError, setListenError] = useState(false);
+  const [following, setFollowing] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const mounted = useRef(false);
+  const followEnabled = useRef(true);
   const operationInProgress = useRef(false);
   const readQueue = useRef(Promise.resolve());
   const viewGeneration = useRef(0);
@@ -201,7 +290,7 @@ export default function App() {
   const readSnapshot = useCallback(() => {
     const generation = viewGeneration.current;
     function isCurrentView() {
-      return mounted.current && generation === viewGeneration.current;
+      return mounted.current && followEnabled.current && generation === viewGeneration.current;
     }
     const request = readQueue.current.then(async () => {
       if (!isCurrentView()) return;
@@ -210,8 +299,12 @@ export default function App() {
         if (!isCurrentView()) return;
         setSnapshot(current);
         setReadError('');
+        setSyncing(false);
       } catch (error) {
-        if (isCurrentView()) setReadError(errorText(error));
+        if (isCurrentView()) {
+          setReadError(errorText(error));
+          setSyncing(false);
+        }
       }
     });
     readQueue.current = request;
@@ -220,13 +313,21 @@ export default function App() {
 
   useEffect(() => {
     mounted.current = true;
+    return () => {
+      mounted.current = false;
+      viewGeneration.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!following) return;
     let disposed = false;
     let unsubscribe: (() => void) | undefined;
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
     let queuedSince: number | undefined;
 
     function scheduleRefresh() {
-      if (disposed) return;
+      if (disposed || !followEnabled.current) return;
       const now = Date.now();
       queuedSince ??= now;
       clearTimeout(debounceTimer);
@@ -238,11 +339,12 @@ export default function App() {
     }
 
     void listen('myloop:changed', scheduleRefresh).then((unlisten) => {
-      if (disposed) {
-        unlisten();
+      if (disposed || !followEnabled.current) {
+        void Promise.resolve().then(unlisten).catch(() => {});
         return;
       }
       unsubscribe = unlisten;
+      setListenError(false);
       void readSnapshot();
     }).catch(() => {
       if (!disposed) {
@@ -254,22 +356,22 @@ export default function App() {
 
     return () => {
       disposed = true;
-      mounted.current = false;
-      viewGeneration.current++;
       clearTimeout(debounceTimer);
-      unsubscribe?.();
+      if (unsubscribe) void Promise.resolve().then(unsubscribe).catch(() => {});
     };
-  }, [readSnapshot]);
+  }, [following, readSnapshot]);
 
   async function perform(operation: Operation, args: Record<string, string>) {
-    if (operationInProgress.current) return;
+    if (operationInProgress.current || !followEnabled.current) return false;
     operationInProgress.current = true;
     setActionError('');
     setPending(operation);
     try {
       await invoke(operation, args);
+      return true;
     } catch (error) {
       if (mounted.current) setActionError(`${errorLabels[operation]}。 ${errorText(error)}`);
+      return false;
     } finally {
       if (mounted.current) {
         await readSnapshot();
@@ -280,23 +382,36 @@ export default function App() {
   }
 
   const issue = snapshot?.issue;
+  const currentIssueUrl = issueUrl ?? issue?.url ?? '';
   const run = snapshot?.run;
   const candidate = run?.candidate;
   const loading = !snapshot && !readError;
   const publishing = Boolean(candidate?.publishing) || pending === 'publish_candidate';
-  const controlsDisabled = !snapshot || Boolean(readError) || pending !== null || publishing;
+  const controlsDisabled = !snapshot || !following || syncing || Boolean(readError) || pending !== null || publishing;
   const canStop = run?.status === 'starting' || run?.status === 'running' || run?.status === 'checking';
   const hasActiveRun = canStop || run?.status === 'stopping';
-  const isPilotIssue = issue?.number === 1 && issue.repository.toLowerCase() === pilotRepository;
-  const canPublish = !controlsDisabled && Boolean(
-    issue && run?.taskId === issue.taskId && run.status === 'completed' && candidate?.verified && !candidate.pr,
+  const retainsDelivery = run?.retainsDelivery ?? Boolean(candidate?.pr);
+  const issueOpen = issue?.state.toLowerCase() === 'open';
+  const canConfigureRepair = issueOpen && !retainsDelivery;
+  const canRepair = !controlsDisabled && canConfigureRepair && Boolean(checkProfile);
+  const canRetry = Boolean(issue && run?.taskId === issue.taskId &&
+    (run.status === 'interrupted' || run.status === 'failed') &&
+    (run.mode !== 'repair' || canConfigureRepair));
+  const canSend = !controlsDisabled && Boolean(issue && run?.taskId === issue.taskId &&
+    (run.status === 'starting' || run.status === 'running'));
+  const canAccessPublish = !controlsDisabled && Boolean(
+    issue && run?.taskId === issue.taskId && run.status === 'completed' && candidate?.verified,
   );
+  const canPublish = canAccessPublish && !candidate?.pr && issueOpen && run?.issueMatches !== false;
+  const canReconcile = canAccessPublish && Boolean(candidate?.pr);
 
   function importIssue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const url = issueUrl.trim();
+    const url = currentIssueUrl.trim();
     if (url && !controlsDisabled && !hasActiveRun) {
-      void perform('import_issue', { url });
+      void perform('import_issue', { url }).then((success) => {
+        if (success && mounted.current) setCheckProfile('');
+      });
     }
   }
 
@@ -305,8 +420,21 @@ export default function App() {
     void readSnapshot();
   }
 
+  function toggleFollowing() {
+    if (following) {
+      followEnabled.current = false;
+      viewGeneration.current++;
+      setFollowing(false);
+      setSyncing(false);
+      return;
+    }
+    followEnabled.current = true;
+    setSyncing(true);
+    setFollowing(true);
+  }
+
   function publishCandidate(sha: string) {
-    if (!canPublish || !run || run.candidate?.sha !== sha) return;
+    if ((!canPublish && !canReconcile) || !run || run.candidate?.sha !== sha) return;
     void perform('publish_candidate', { runId: run.id, candidateSha: sha });
   }
 
@@ -324,16 +452,27 @@ export default function App() {
       <div className="app-content">
         <header className="topbar">
           <span className="topbar-repository">{pilotRepository}</span>
-          <button className="button button-secondary" type="button" onClick={refreshManually}>刷新状态</button>
+          <div className="button-group">
+            {following && (
+              <button className="button button-secondary" type="button" onClick={refreshManually} disabled={syncing}>
+                刷新状态
+              </button>
+            )}
+            <button className="button button-secondary" type="button" onClick={toggleFollowing}>
+              {following ? '暂停跟进' : '重新同步'}
+            </button>
+          </div>
         </header>
         <main id="workbench" className="workbench">
           <h1>工作台</h1>
+          {!following && <p className="notice" role="status">跟进已暂停。界面保留上次同步的记录，执行端仍可继续运行。</p>}
+          {syncing && <p className="notice" role="status">正在重新同步运行状态和回执。</p>}
           {readError && (
             <p className="notice notice-error" role="alert">
               无法读取运行状态。{snapshot && '页面保留上一次读取的结果。'} {readError}
             </p>
           )}
-          {listenError && (
+          {following && listenError && (
             <p className="notice" role="status">实时更新不可用。可通过「刷新状态」查看最新结果。</p>
           )}
           {actionError && <p className="notice notice-error" role="alert">{actionError}</p>}
@@ -345,7 +484,8 @@ export default function App() {
                 <input
                   id="issue-url"
                   type="url"
-                  value={issueUrl}
+                  value={currentIssueUrl}
+                  placeholder={`https://github.com/${pilotRepository}/issues/…`}
                   onChange={(event) => setIssueUrl(event.target.value)}
                   autoCapitalize="none"
                   spellCheck={false}
@@ -354,7 +494,7 @@ export default function App() {
                 <button
                   className="button button-secondary"
                   type="submit"
-                  disabled={controlsDisabled || hasActiveRun || !issueUrl.trim()}
+                  disabled={controlsDisabled || hasActiveRun || !currentIssueUrl.trim()}
                 >
                   {pending === 'import_issue' ? '导入中…' : '导入工单'}
                 </button>
@@ -388,7 +528,7 @@ export default function App() {
                       <button
                         className="button button-secondary"
                         type="button"
-                        disabled={controlsDisabled || !issue}
+                        disabled={controlsDisabled || !issue || retainsDelivery}
                         onClick={() => issue && void perform('start_run', { taskId: issue.taskId })}
                       >
                         {pending === 'start_run' ? '启动中…' : '只读运行'}
@@ -396,18 +536,58 @@ export default function App() {
                       <button
                         className="button button-primary"
                         type="button"
-                        disabled={controlsDisabled || !isPilotIssue}
-                        onClick={() => issue && void perform('start_repair', { taskId: issue.taskId })}
+                        disabled={!canRepair}
+                        onClick={() => issue && checkProfile && void perform('start_repair', { taskId: issue.taskId, checkProfile })}
                       >
                         {pending === 'start_repair' ? '启动修复…' : '修复并检查'}
                       </button>
+                      {canRetry && run && (
+                        <button
+                          className="button button-secondary"
+                          type="button"
+                          disabled={controlsDisabled}
+                          onClick={() => void perform('retry_run', { runId: run.id })}
+                        >
+                          {pending === 'retry_run' ? '重新启动中…' : '带上下文重新尝试'}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
-                {isPilotIssue && (
-                  <p className="run-scope">修复只在独立工作目录修改代码并运行检查。</p>
+                {retainsDelivery && (
+                  <p className="muted">此工单已有受测候选，可继续核对交付记录。</p>
                 )}
-                {run ? <RunDetails run={run} /> : (
+                {run?.issueMatches === false && candidate?.verified && !candidate.pr && (
+                  <p className="muted">工单状态或验收资料已更新。请按当前工单重新核对。</p>
+                )}
+                {canConfigureRepair && !hasActiveRun && (
+                  <div className="repair-options">
+                    <label htmlFor="check-profile">回归检查</label>
+                    <select
+                      id="check-profile"
+                      value={checkProfile}
+                      onChange={(event) => setCheckProfile(event.target.value as CheckProfile | '')}
+                      disabled={controlsDisabled}
+                    >
+                      <option value="">选择检查范围</option>
+                      <option value="workbench">工作台筛选回归</option>
+                      <option value="session-history">会话历史回归</option>
+                    </select>
+                    <p className="muted">修复只在独立工作目录修改代码并运行检查。</p>
+                  </div>
+                )}
+                {run ? (
+                  <>
+                    <GuidancePanel
+                      key={run.id}
+                      run={run}
+                      canSend={canSend}
+                      sending={pending === 'send_guidance'}
+                      send={(text) => perform('send_guidance', { runId: run.id, text })}
+                    />
+                    <RunDetails run={run} />
+                  </>
+                ) : (
                   <p className="empty muted">
                     {loading ? '正在读取运行状态…' : readError ? '暂时无法读取运行状态。' :
                       issue ? '启动 Codex 后，这里会显示实际运行事件。' : '先导入 GitHub 工单，再启动运行。'}
@@ -420,6 +600,7 @@ export default function App() {
                   candidate={candidate}
                   repository={issue?.repository}
                   canPublish={canPublish}
+                  canReconcile={canReconcile}
                   publishing={publishing}
                   onPublish={publishCandidate}
                 />

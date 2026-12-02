@@ -17,7 +17,7 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; }
-button, input { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button, a, summary { -webkit-tap-highlight-color: transparent; }
 button { cursor: pointer; }
 button:disabled { opacity: .55; cursor: not-allowed; }
@@ -133,7 +133,28 @@ code, pre { font-family: "SF Mono", Consolas, ui-monospace, monospace; }
 .session-heading { justify-content: space-between; min-height: 67px; }
 .run-column { display: grid; min-width: 0; gap: 16px; }
 .button-group { display: flex; flex-wrap: wrap; gap: 8px; }
-.run-scope { padding: 10px 19px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: .83rem; line-height: 1.5; }
+.repair-options, .guidance-section { padding: 12px 19px; border-bottom: 1px solid var(--line); }
+.repair-options { display: grid; grid-template-columns: auto minmax(0, 220px); align-items: center; gap: 7px 10px; font-size: .84rem; }
+.repair-options label, .guidance-form label { color: #3f5a4d; font-weight: 650; }
+.repair-options p { grid-column: 1 / -1; line-height: 1.5; }
+.repair-options select, .guidance-form textarea {
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid #d2dfd5;
+  border-radius: 8px;
+  background: white;
+  color: var(--ink);
+}
+.guidance-section { display: grid; gap: 9px; font-size: .85rem; }
+.guidance-section h3 { font-size: .95rem; }
+.guidance-section p { line-height: 1.5; overflow-wrap: anywhere; }
+.guidance-error { color: #832d31; }
+.guidance-list { display: grid; gap: 6px; max-height: 210px; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.guidance-list li { display: flex; align-items: flex-start; gap: 9px; padding: 8px; border-radius: 7px; background: #f2f7f3; }
+.guidance-list p { min-width: 0; white-space: pre-wrap; }
+.guidance-form { display: grid; gap: 6px; }
+.guidance-form textarea { width: 100%; resize: vertical; }
+.guidance-form button { justify-self: start; }
 
 .button {
   display: inline-flex;
@@ -338,7 +359,7 @@ summary { width: fit-content; padding-block: 10px; color: #38574a; font-size: .8
   .workbench { padding-top: 18px; }
   .workbench h1 { margin-bottom: 13px; }
   .workbench-grid, .run-column { gap: 11px; }
-  .card-heading, .issue-form, .issue-details, .run-content, .run-scope, .candidate-content, .empty { padding-inline: 14px; }
+  .card-heading, .issue-form, .issue-details, .run-content, .repair-options, .guidance-section, .candidate-content, .empty { padding-inline: 14px; }
   .run-error { margin-inline: 14px; }
 }
 

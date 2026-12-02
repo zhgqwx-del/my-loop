@@ -47,6 +47,12 @@ pub struct Event {
     pub message: String,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
+    pub guidance_id: Option<i64>,
+}
+
+pub struct Guidance {
+    pub id: i64,
+    pub text: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -337,7 +343,105 @@ fn report(
         message: message.to_string(),
         thread_id: thread_id.map(str::to_owned),
         turn_id: turn_id.map(str::to_owned),
+        guidance_id: None,
     });
+}
+
+struct PendingGuidance {
+    id: i64,
+    request_id: String,
+    deadline: Instant,
+}
+
+struct GuidanceQueue {
+    incoming: mpsc::Receiver<Guidance>,
+    pending: Option<PendingGuidance>,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+}
+
+impl GuidanceQueue {
+    fn send_next(&mut self, server: &mut Server, emit: &mut impl FnMut(Event)) {
+        if let Some(pending) = &self.pending {
+            if Instant::now() < pending.deadline {
+                return;
+            }
+            let id = pending.id;
+            self.pending = None;
+            self.report(id, false, emit);
+        }
+        let (Some(thread_id), Some(turn_id)) = (&self.thread_id, &self.turn_id) else {
+            return;
+        };
+        let Ok(guidance) = self.incoming.try_recv() else {
+            return;
+        };
+        let request_id = format!("myloop-steer-{}", guidance.id);
+        // expectedTurnId prevents a delayed request from joining a different turn.
+        if server
+            .send(json!({
+                "id": request_id,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": thread_id,
+                    "expectedTurnId": turn_id,
+                    "input": [{"type": "text", "text": guidance.text}],
+                },
+            }))
+            .is_err()
+        {
+            self.report(guidance.id, false, emit);
+            return;
+        }
+        self.pending = Some(PendingGuidance {
+            id: guidance.id,
+            request_id,
+            deadline: Instant::now() + REQUEST_TIMEOUT,
+        });
+    }
+
+    fn handle_reply(&mut self, message: &Value, emit: &mut impl FnMut(Event)) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        if message.get("method").is_some() || message["id"] != pending.request_id {
+            return false;
+        }
+        let acknowledged = Instant::now() < pending.deadline
+            && message.get("error").is_none()
+            && self
+                .turn_id
+                .as_deref()
+                .is_some_and(|turn_id| message["result"]["turnId"] == turn_id);
+        let id = pending.id;
+        self.pending = None;
+        self.report(id, acknowledged, emit);
+        true
+    }
+
+    fn defer_remaining(&mut self, emit: &mut impl FnMut(Event)) {
+        if let Some(pending) = self.pending.take() {
+            self.report(pending.id, false, emit);
+        }
+        for guidance in self.incoming.try_iter() {
+            self.report(guidance.id, false, emit);
+        }
+    }
+
+    fn report(&self, id: i64, acknowledged: bool, emit: &mut impl FnMut(Event)) {
+        let (kind, message) = if acknowledged {
+            ("guidance_acknowledged", "Codex 已确认接收这条补充。")
+        } else {
+            ("guidance_deferred", "本轮未确认这条补充，已保留记录。")
+        };
+        emit(Event {
+            kind,
+            message: message.to_owned(),
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            guidance_id: Some(id),
+        });
+    }
 }
 
 fn matches_workspace_path(value: &Value, cwd: &Path) -> bool {
@@ -386,7 +490,25 @@ fn verify_thread<'a>(result: &'a Value, mode: Mode, cwd: &Path) -> Result<&'a st
 pub fn run(
     options: RunOptions,
     stop: Arc<AtomicBool>,
+    guidance: mpsc::Receiver<Guidance>,
     mut emit: impl FnMut(Event),
+) -> Result<Outcome, String> {
+    let mut guidance = GuidanceQueue {
+        incoming: guidance,
+        pending: None,
+        thread_id: None,
+        turn_id: None,
+    };
+    let result = run_session(options, &stop, &mut guidance, &mut emit);
+    guidance.defer_remaining(&mut emit);
+    result
+}
+
+fn run_session(
+    options: RunOptions,
+    stop: &AtomicBool,
+    guidance: &mut GuidanceQueue,
+    emit: &mut impl FnMut(Event),
 ) -> Result<Outcome, String> {
     if stop.load(Ordering::Acquire) {
         return Ok(Outcome::Interrupted);
@@ -403,13 +525,13 @@ pub fn run(
         .ok_or("Codex 工作目录需要有效的 UTF-8 路径。")?;
     let mut server = Server::spawn(&options.executable, &directory)?;
     report(
-        &mut emit,
+        emit,
         "server_started",
         "已启动本地 Codex App Server。",
         None,
         None,
     );
-    if !server.initialize(&stop)? {
+    if !server.initialize(stop)? {
         return Ok(Outcome::Interrupted);
     }
     server.request(
@@ -421,15 +543,16 @@ pub fn run(
     )?;
     let Some(result) = server.reply(
         START_THREAD,
-        &stop,
+        stop,
         "Codex 无法以指定权限启动线程，请检查本机配置和目录访问权限。",
     )?
     else {
         return Ok(Outcome::Interrupted);
     };
     let thread_id = verify_thread(&result, options.mode, &directory)?;
+    guidance.thread_id = Some(thread_id.to_owned());
     report(
-        &mut emit,
+        emit,
         "thread_started",
         match options.mode {
             Mode::Observe => "已建立只读 Codex 线程。",
@@ -452,7 +575,7 @@ pub fn run(
             "sandboxPolicy": options.mode.sandbox_policy(),
         }),
     )?;
-    run_turn(&mut server, thread_id, &stop, &mut emit)
+    run_turn(&mut server, thread_id, stop, guidance, emit)
 }
 
 pub fn run_check(
@@ -553,6 +676,7 @@ fn run_turn(
     server: &mut Server,
     thread_id: &str,
     stop: &AtomicBool,
+    guidance: &mut GuidanceQueue,
     emit: &mut impl FnMut(Event),
 ) -> Result<Outcome, String> {
     let start_deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -608,6 +732,9 @@ fn run_turn(
         } else if turn_id.is_none() && now >= start_deadline {
             return Err("等待 Codex 开始当前轮超时。".to_string());
         }
+        if interrupt_deadline.is_none() {
+            guidance.send_next(server, emit);
+        }
 
         let message = match server.receive() {
             Ok(Some(message)) => message,
@@ -624,6 +751,9 @@ fn run_turn(
             }
             Err(error) => return Err(error),
         };
+        if guidance.handle_reply(&message, emit) {
+            continue;
+        }
         let method = message["method"].as_str();
         let params = &message["params"];
         if let (Some(method), Some(id)) = (method, message.get("id")) {
@@ -660,6 +790,9 @@ fn run_turn(
             };
             if turn_id.as_deref().is_some_and(|current| current != id) {
                 continue;
+            }
+            if method != Some("turn/completed") && turn["status"] == "inProgress" {
+                guidance.turn_id.get_or_insert_with(|| id.to_owned());
             }
             if turn_id.is_none() {
                 turn_id = Some(id.to_owned());
@@ -746,6 +879,43 @@ fn run_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guidance_needs_the_exact_request_and_turn_acknowledgement() {
+        let (_, incoming) = mpsc::channel();
+        let mut queue = GuidanceQueue {
+            incoming,
+            pending: None,
+            thread_id: Some("thread-1".into()),
+            turn_id: Some("turn-1".into()),
+        };
+        for (reply, kind) in [
+            (
+                json!({"result": {"turnId": "turn-1"}}),
+                "guidance_acknowledged",
+            ),
+            (json!({"result": {"turnId": "turn-2"}}), "guidance_deferred"),
+            (json!({"error": {"code": -32602}}), "guidance_deferred"),
+        ] {
+            queue.pending = Some(PendingGuidance {
+                id: 7,
+                request_id: "myloop-steer-7".into(),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            });
+            let mut events = Vec::new();
+            let mut unrelated = reply.clone();
+            unrelated["id"] = json!("myloop-steer-8");
+            assert!(!queue.handle_reply(&unrelated, &mut |event| events.push(event)));
+            assert!(events.is_empty());
+
+            let mut reply = reply;
+            reply["id"] = json!("myloop-steer-7");
+            assert!(queue.handle_reply(&reply, &mut |event| events.push(event)));
+            assert_eq!(events[0].kind, kind);
+            assert_eq!(events[0].guidance_id, Some(7));
+            assert_eq!(events[0].turn_id.as_deref(), Some("turn-1"));
+        }
+    }
 
     #[test]
     fn accepts_only_verified_read_only_threads() {

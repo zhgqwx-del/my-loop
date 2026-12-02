@@ -12,14 +12,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const OWNER: &str = "zhgqwx-del";
 const ORIGIN: &str = "https://github.com/zhgqwx-del/my-loop.git";
 const BASE_BRANCH: &str = "main";
-const DELIVERY_BRANCH: &str = "myloop/issue-1-r1";
 const API_VERSION: &str = "2026-03-10";
 const MAX_OUTPUT: usize = 1_048_576;
 
 pub struct Draft<'a> {
     pub directory: &'a Path,
+    pub issue_number: u64,
+    pub existing_pr: Option<u64>,
     pub base: &'a str,
     pub branch: &'a str,
+    pub baseline: &'a str,
     pub sha: &'a str,
     pub title: &'a str,
     pub body: &'a str,
@@ -81,7 +83,7 @@ struct RemotePull {
 
 pub fn publish(plan: Draft<'_>) -> Result<PullRequest, String> {
     validate_plan(&plan)?;
-    let baseline = verify_workspace(&plan)?;
+    verify_workspace(&plan)?;
 
     let gh = github_cli()?;
     let login: Login = github_json(
@@ -114,9 +116,9 @@ pub fn publish(plan: Draft<'_>) -> Result<PullRequest, String> {
     if let Some(existing) = reconcile(&gh, &endpoint, repository.id, &plan)? {
         return Ok(existing);
     }
-    verify_remote_baseline(&gh, &repository_endpoint, &baseline)?;
+    verify_remote_baseline(&gh, &repository_endpoint, plan.baseline)?;
     ensure_branch(&gh, &reference, &plan)?;
-    verify_remote_baseline(&gh, &repository_endpoint, &baseline)?;
+    verify_remote_baseline(&gh, &repository_endpoint, plan.baseline)?;
 
     let mut create = github(&gh);
     create.args([
@@ -149,8 +151,11 @@ pub fn publish(plan: Draft<'_>) -> Result<PullRequest, String> {
 
 fn validate_plan(plan: &Draft<'_>) -> Result<(), String> {
     if !plan.directory.is_absolute()
-        || plan.branch != DELIVERY_BRANCH
+        || plan.issue_number == 0
+        || plan.existing_pr == Some(0)
+        || plan.branch != format!("myloop/issue-{}-r1", plan.issue_number)
         || plan.base != BASE_BRANCH
+        || !valid_sha(plan.baseline)
         || !valid_sha(plan.sha)
     {
         return Err("发布计划与 R1 绑定的工作区、分支或候选提交不符。".to_owned());
@@ -175,7 +180,7 @@ fn valid_sha(sha: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn verify_workspace(plan: &Draft<'_>) -> Result<String, String> {
+fn verify_workspace(plan: &Draft<'_>) -> Result<(), String> {
     for arguments in [
         ["remote", "get-url", "--all", "origin"].as_slice(),
         ["remote", "get-url", "--push", "--all", "origin"].as_slice(),
@@ -205,10 +210,10 @@ fn verify_workspace(plan: &Draft<'_>) -> Result<String, String> {
         git(plan.directory).args(["rev-parse", "--verify", "HEAD^1"]),
         "无法读取候选提交的基线。",
     )?;
-    if !valid_sha(baseline.trim()) {
-        return Err("候选提交的基线无效。".to_owned());
+    if baseline.trim() != plan.baseline {
+        return Err("候选提交的父提交与已验证基线不一致。".to_owned());
     }
-    Ok(baseline.trim().to_owned())
+    Ok(())
 }
 
 fn verify_remote_baseline(gh: &Path, endpoint: &str, baseline: &str) -> Result<(), String> {
@@ -245,9 +250,24 @@ fn reconcile(
         ],
         "无法核对 GitHub 上已有的草稿 PR，请稍后重试。",
     )?;
-    match pulls.as_slice() {
-        [] => Ok(None),
-        [pull] => exact_pull(pull, repository_id, plan).map(Some),
+    reconcile_pulls(&pulls, repository_id, plan)
+}
+
+fn reconcile_pulls(
+    pulls: &[RemotePull],
+    repository_id: u64,
+    plan: &Draft<'_>,
+) -> Result<Option<PullRequest>, String> {
+    match (pulls, plan.existing_pr) {
+        ([], Some(expected)) => Err(format!(
+            "本地已有草稿 PR #{expected} 的回执。当前分支未查到该 PR，请在 GitHub 核对。"
+        )),
+        ([pull], Some(expected)) if pull.number != expected => Err(format!(
+            "候选分支上的 PR #{} 与本地回执 #{expected} 不符。请在 GitHub 核对。",
+            pull.number
+        )),
+        ([], None) => Ok(None),
+        ([pull], _) => exact_pull(pull, repository_id, plan).map(Some),
         _ => Err("候选分支已有多条 PR，请在 GitHub 核对。".to_owned()),
     }
 }
@@ -550,33 +570,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn reconciles_only_the_same_open_draft_and_delivery_material() {
-        let sha = "0123456789012345678901234567890123456789";
-        let directory = std::env::current_dir().unwrap();
-        let plan = Draft {
-            directory: &directory,
-            base: "main",
-            branch: DELIVERY_BRANCH,
-            sha,
-            title: "Fix the workbench search",
-            body: "Issue #1\nEvidence: passed\n<!-- myloop-test -->",
-            marker: "<!-- myloop-test -->",
-        };
+    fn remote_draft(plan: &Draft<'_>, pull_number: u64) -> RemotePull {
         let source = json!({ "id": 42, "full_name": BOUND_REPOSITORY });
-        let remote: RemotePull = serde_json::from_value(json!({
-            "number": 2,
-            "html_url": format!("https://github.com/{BOUND_REPOSITORY}/pull/2"),
+        serde_json::from_value(json!({
+            "number": pull_number,
+            "html_url": format!("https://github.com/{BOUND_REPOSITORY}/pull/{pull_number}"),
             "state": "open",
             "draft": true,
             "title": plan.title,
             "body": plan.body,
-            "head": { "ref": plan.branch, "sha": sha, "repo": source },
-            "base": { "ref": plan.base, "sha": sha, "repo": source },
+            "head": { "ref": plan.branch, "sha": plan.sha, "repo": source },
+            "base": { "ref": plan.base, "sha": plan.baseline, "repo": source },
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn reconciles_only_the_same_open_draft_and_delivery_material() {
+        let directory = std::env::current_dir().unwrap();
+        let plan = Draft {
+            directory: &directory,
+            issue_number: 1,
+            existing_pr: None,
+            base: "main",
+            branch: "myloop/issue-1-r1",
+            baseline: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            sha: "0123456789012345678901234567890123456789",
+            title: "Fix the workbench search",
+            body: "Issue #1\nEvidence: passed\n<!-- myloop-test -->",
+            marker: "<!-- myloop-test -->",
+        };
+        let remote = remote_draft(&plan, 2);
 
         validate_plan(&plan).unwrap();
+        assert!(reconcile_pulls(&[], 42, &plan).unwrap().is_none());
+        assert_eq!(
+            reconcile_pulls(&[remote_draft(&plan, 2)], 42, &plan)
+                .unwrap()
+                .unwrap()
+                .number,
+            2
+        );
         assert_eq!(exact_pull(&remote, 42, &plan).unwrap().number, 2);
         assert!(exact_pull(&remote, 43, &plan).is_err());
 
@@ -586,5 +620,34 @@ mod tests {
         conflict.body = Some(plan.body.into());
         conflict.state = "closed".into();
         assert!(exact_pull(&conflict, 42, &plan).is_err());
+    }
+
+    #[test]
+    fn second_issue_reuses_only_its_own_candidate_branch() {
+        let directory = std::env::current_dir().unwrap();
+        let mut plan = Draft {
+            directory: &directory,
+            issue_number: 3,
+            existing_pr: Some(4),
+            base: "main",
+            branch: "myloop/issue-3-r1",
+            baseline: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            title: "Fix the next workbench issue",
+            body: "Issue #3\nEvidence: passed\n<!-- myloop-test-3 -->",
+            marker: "<!-- myloop-test-3 -->",
+        };
+        validate_plan(&plan).unwrap();
+        assert!(reconcile_pulls(&[], 42, &plan).is_err());
+        assert!(reconcile_pulls(&[remote_draft(&plan, 5)], 42, &plan).is_err());
+        let mut remote = [remote_draft(&plan, 4)];
+        let receipt = reconcile_pulls(&remote, 42, &plan).unwrap().unwrap();
+        assert_eq!(receipt.number, 4);
+        assert_eq!(receipt.head_sha, plan.sha);
+
+        remote[0].head.name = "myloop/issue-1-r1".into();
+        assert!(reconcile_pulls(&remote, 42, &plan).is_err());
+        plan.branch = "myloop/issue-1-r1";
+        assert!(validate_plan(&plan).is_err());
     }
 }

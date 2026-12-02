@@ -4,8 +4,94 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{atomic::AtomicBool, Arc};
 
-pub const PILOT_BASELINE: &str = "59e433cd2d8e6f66f8ea155d1038003431565bc3";
-const EXPECTED_FILES: [&str; 2] = ["prototype/MyLoop.html", "prototype/dist/app.js"];
+const COMMON_FILES: [&str; 2] = ["prototype/MyLoop.html", "prototype/dist/app.js"];
+const HISTORY_CHECK: &str = "scripts/check-session-history.mjs";
+const HISTORY_FIXTURE: &[u8] = include_bytes!("../../scripts/check-session-history.mjs");
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profile {
+    Workbench,
+    SessionHistory,
+}
+
+impl Profile {
+    fn summary(self) -> &'static str {
+        match self {
+            Self::Workbench => "打开搜索结果后保留搜索词、筛选及匹配结果。",
+            Self::SessionHistory => "单仓任务启动新尝试时保留旧会话的记录、人工答复和尝试编号。",
+        }
+    }
+
+    pub fn allowed_files(self) -> &'static [&'static str] {
+        match self {
+            Self::Workbench => &COMMON_FILES,
+            Self::SessionHistory => &[
+                COMMON_FILES[0],
+                COMMON_FILES[1],
+                "prototype/dist/integrations.js",
+                "prototype/dist/integrations.css",
+            ],
+        }
+    }
+
+    pub fn verification(self) -> &'static [(&'static str, &'static [&'static str])] {
+        match self {
+            Self::Workbench => &[
+                (
+                    "单文件入口同步",
+                    &["scripts/build-prototype.mjs", "--check"],
+                ),
+                ("工作台回归", &["scripts/check-workbench.mjs"]),
+            ],
+            Self::SessionHistory => &[
+                (
+                    "单文件入口同步",
+                    &["scripts/build-prototype.mjs", "--check"],
+                ),
+                ("工作台回归", &["scripts/check-workbench.mjs"]),
+                ("单仓会话历史回归", &[HISTORY_CHECK]),
+            ],
+        }
+    }
+
+    pub fn baseline_check(self) -> &'static [&'static str] {
+        match self {
+            Self::Workbench => &["scripts/check-workbench.mjs", "--expect-known-bug"],
+            Self::SessionHistory => &[HISTORY_CHECK, "--expect-known-bug"],
+        }
+    }
+
+    pub fn install_verifier(self, directory: &Path) -> Result<(), String> {
+        if let Self::SessionHistory = self {
+            use std::io::Write;
+            let path = directory.join(HISTORY_CHECK);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => file
+                    .write_all(HISTORY_FIXTURE)
+                    .map_err(|_| "无法写入受信任的会话历史回归脚本。".to_owned())?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    verify_verifier(&path)?
+                }
+                Err(_) => return Err("无法准备会话历史回归脚本。".to_owned()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_verifier(path: &Path) -> Result<(), String> {
+    let regular =
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file());
+    if !regular || std::fs::read(path).ok().as_deref() != Some(HISTORY_FIXTURE) {
+        return Err("检查脚本与受信任版本不一致。".to_owned());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,37 +120,24 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    pub fn marker(&self) -> String {
-        format!("<!-- myloop-r1-issue-1:{} -->", self.sha)
+    pub fn marker(&self, issue_number: u64) -> String {
+        format!("<!-- myloop-r1-issue-{issue_number}:{} -->", self.sha)
     }
 
-    pub fn finalize(&mut self, job: &Job, baseline: &Check) {
+    pub fn finalize(&mut self, job: &Job, profile: Profile, baseline: &Check) {
         self.verified = baseline.exit_code == 0
-            && self.checks.len() == 2
+            && self.checks.len() == profile.verification().len()
             && self.checks.iter().all(|check| check.exit_code == 0);
         let results: String = self
             .checks
             .iter()
             .map(|check| format!("- `{}` · exit {}\n", check.command, check.exit_code))
             .collect();
-        // The public report contains only fixed output lines from the pinned harness.
-        let regression_lines =
-            self.checks
-                .last()
-                .map(|check| &check.output)
-                .into_iter()
-                .flat_map(|text| text.lines())
-                .filter(|line| {
-                    matches!(*line,
-                "dist/index.html retained the active filter, search query and result list." |
-                "MyLoop.html retained the active filter, search query and result list.")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+        // Publish fixed check names, commands and exit codes. Full output stays in the local receipt.
         self.draft_body = format!(
-            "## 变更\n\n打开工作台搜索结果时保留队列的搜索词、筛选和匹配结果，并同步单文件入口。\n\n对应 Issue #{} · {}\n\n## 受测版本\n\n- 基线 `{}`\n- 候选 `{}`\n\n## 回归证据\n\n- 基线 `{}` · exit {}，两个原型入口均复现故障。\n{}\n```text\n{}\n```\n\n候选检查在 MyLoop 的只读检查环境运行，退出码与上述候选提交关联。请在 GitHub 核对差异、验收条件及检查记录。\n\n{}",
-            job.issue.number, job.issue.url, self.baseline_sha, self.sha,
-            baseline.command, baseline.exit_code, results, regression_lines, self.marker(),
+            "## 变更\n\n{}\n\n对应 Issue #{} · {}\n\n## 受测版本\n\n- 基线 `{}`\n- 候选 `{}`\n\n## 回归证据\n\n- 基线 `{}` · exit {}，两个原型入口均复现故障。\n{}\n候选检查在 MyLoop 的只读检查环境运行，退出码与上述候选提交关联。\n\n{}",
+            profile.summary(), job.issue.number, job.issue.url, self.baseline_sha, self.sha,
+            baseline.command, baseline.exit_code, results, self.marker(job.issue.number),
         );
     }
 }
@@ -131,7 +204,12 @@ pub fn check(
     })
 }
 
-pub fn commit(job: &Job, directory: &Path, baseline: &str) -> Result<Candidate, String> {
+pub fn commit(
+    job: &Job,
+    profile: Profile,
+    directory: &Path,
+    baseline: &str,
+) -> Result<Candidate, String> {
     if sha(directory, "HEAD")? != baseline {
         return Err("工作副本已偏离本次基线，无法生成候选。".to_owned());
     }
@@ -139,18 +217,32 @@ pub fn commit(job: &Job, directory: &Path, baseline: &str) -> Result<Candidate, 
         directory,
         &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
     )?;
-    let mut changed: Vec<&str> = status.split_terminator('\0').collect();
-    changed.sort_unstable();
-    let expected: Vec<String> = EXPECTED_FILES
-        .iter()
-        .map(|path| format!(" M {path}"))
-        .collect();
-    if changed != expected {
-        return Err(
-            "候选只允许修改工作台的 app.js 和生成的 MyLoop.html。请检查未提交的改动。".to_owned(),
-        );
+    let mut files = Vec::new();
+    for item in status.split_terminator('\0') {
+        let name = if let Some(name) = item
+            .strip_prefix(" M ")
+            .filter(|name| profile.allowed_files().contains(name))
+        {
+            name
+        } else if item == format!("?? {HISTORY_CHECK}")
+            && matches!(profile, Profile::SessionHistory)
+        {
+            HISTORY_CHECK
+        } else {
+            return Err("工作副本有超出任务范围的变更，暂缓提交候选。".to_owned());
+        };
+        files.push(name.to_owned());
     }
-    for name in EXPECTED_FILES {
+    if !COMMON_FILES
+        .iter()
+        .all(|name| files.iter().any(|file| file == name))
+    {
+        return Err("候选需要包含工作台源码与生成的单文件原型。".to_owned());
+    }
+    if matches!(profile, Profile::SessionHistory) {
+        verify_verifier(&directory.join(HISTORY_CHECK))?;
+    }
+    for name in &files {
         let metadata = std::fs::symlink_metadata(directory.join(name))
             .map_err(|_| "候选文件无法读取。".to_owned())?;
         if !metadata.file_type().is_file() {
@@ -158,10 +250,22 @@ pub fn commit(job: &Job, directory: &Path, baseline: &str) -> Result<Candidate, 
         }
     }
     git_text(directory, &["diff", "--check", "HEAD", "--"])?;
-    git_text(
-        directory,
-        &["add", "--", EXPECTED_FILES[0], EXPECTED_FILES[1]],
-    )?;
+    let mut add = vec!["add", "--"];
+    add.extend(files.iter().map(String::as_str));
+    git_text(directory, &add)?;
+    git_text(directory, &["diff", "--check", "--cached", "HEAD", "--"])?;
+    let title = format!(
+        "修复 Issue #{} · {}",
+        job.issue.number,
+        job.issue
+            .title
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect::<String>()
+    );
     git_text(
         directory,
         &[
@@ -174,21 +278,18 @@ pub fn commit(job: &Job, directory: &Path, baseline: &str) -> Result<Candidate, 
             "commit",
             "--quiet",
             "-m",
-            "Preserve workbench search and filters when opening a task",
+            &title,
         ],
     )?;
     let candidate = Candidate {
         sha: sha(directory, "HEAD")?,
         baseline_sha: baseline.to_owned(),
-        branch: "myloop/issue-1-r1".to_owned(),
+        branch: format!("myloop/issue-{}-r1", job.issue.number),
         base: job.issue.default_branch.clone(),
-        files: EXPECTED_FILES
-            .iter()
-            .map(|path| (*path).to_owned())
-            .collect(),
+        files,
         checks: Vec::new(),
         verified: false,
-        draft_title: "修复工作台打开任务后清空搜索和筛选".to_owned(),
+        draft_title: title,
         draft_body: String::new(),
         publishing: false,
         publish_error: None,
