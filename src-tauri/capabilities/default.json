@@ -1,0 +1,6 @@
+{
+  "identifier": "main-window",
+  "description": "Local MyLoop workbench window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
