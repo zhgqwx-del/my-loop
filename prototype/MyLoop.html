@@ -1898,13 +1898,15 @@ function closeModal() {
   if (dialog.open) dialog.close();
 }
 
-function selectTask(id, tab = 'overview') {
+function selectTask(id, tab = 'overview', preserveQueue = false) {
   if (!state.tasks.some(task => task.id === id)) return;
   state.selectedId = id;
   state.page = 'workbench';
   state.tab = tab;
-  state.filter = 'all';
-  state.search = '';
+  if (!preserveQueue) {
+    state.filter = 'all';
+    state.search = '';
+  }
 }
 
 function checkDecision(task, notified) {
@@ -2226,7 +2228,7 @@ function returnToCampaign(run, actor, message) {
 const actions = {
   go(value) { if (value in pageLabels) state.page = value; },
   'return-desktop'() { state.page = 'workbench'; },
-  'select-task'(value) { selectTask(value); },
+  'select-task'(value, control) { selectTask(value, 'overview', control.classList.contains('queue-row')); },
   'task-list'() {
     const search = root.querySelector('[data-role="task-search"]');
     search?.focus();
@@ -2628,7 +2630,7 @@ document.addEventListener('click', event => {
   if (!action) return;
   const page = state.page;
   const previousNode = state.nodeView;
-  const result = action(control.dataset.value);
+  const result = action(control.dataset.value, control);
   if (result === false) return;
   render();
   if (page !== state.page) window.scrollTo(0, 0);
