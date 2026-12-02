@@ -121,9 +121,14 @@ const draftLabel = task => taskRepo(task).provider === 'GitLab' ? '草稿 MR' : 
 const currentNode = () => state.page === 'workbench' && selected().id === 'FEAT-301' && state.tab === 'collaboration'
   ? workflowUi.implementations.find(node => node.id === state.nodeView) : undefined;
 const nodeAttempts = (run, node) => run?.nodeAttempts?.[node.id] || [];
+const taskAttempts = task => {
+  const attempts = state.sessions[task.id];
+  // Older previews stored only the latest session for each task.
+  return Array.isArray(attempts) ? attempts : attempts ? [attempts] : [];
+};
 const currentSession = () => {
   const node = currentNode();
-  return node ? nodeAttempts(viewedAgentRun(), node)[0] : state.sessions[selected().id];
+  return node ? nodeAttempts(viewedAgentRun(), node)[0] : taskAttempts(selected())[0];
 };
 const connectionProblem = repo => state.connectionResult?.host === repo.host && state.connectionResult.mode !== 'normal' ? state.connectionResult.mode : null;
 
@@ -262,7 +267,10 @@ function renderTask(task) {
     flow: () => renderFlow(task),
     evidence: () => renderEvidence(task),
     history: () => renderHistory(task),
-    session: () => systemUi.renderSession({ task, session: currentSession(), canOperate: canRunAgents(), button, icon, escapeHtml, badge }),
+    session: () => {
+      const [session, ...history] = taskAttempts(task);
+      return systemUi.renderSession({ task, session, history, canOperate: canRunAgents(), button, icon, escapeHtml, badge });
+    },
     collaboration: () => {
       const run = viewedAgentRun();
       const node = currentNode();
@@ -765,7 +773,8 @@ function startTask() {
   if (!['queued', 'returned', 'accepted', 'paused'].includes(task.stage)) return;
   const repo = taskRepo(task);
   if (connectionProblem(repo) === 'unreachable') return notice('当前实例不可达。恢复连接后可以重新开始。');
-  const previous = currentSession();
+  const attempts = taskAttempts(task);
+  const previous = attempts[0];
   const attempt = (previous?.attempt || 0) + 1;
   const started = {
     id: task.id + ' · Run ' + attempt,
@@ -778,7 +787,7 @@ function startTask() {
     lastSeen: '刚刚',
     events: [],
   };
-  state.sessions[task.id] = started;
+  state.sessions[task.id] = [started, ...attempts];
   sessionEvent(started, '运行已开始', '目标 ' + repoIdentity(repo) + '。准备复现并执行检查。');
   changeTask('running', '进入执行，准备复现与检查');
 }

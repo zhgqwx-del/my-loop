@@ -1200,18 +1200,18 @@ window.myLoopDemo = {
     }).join("")}</ol>`;
   }
 
-  function renderSessionHistory(history, escapeHtml) {
+  function renderSessionHistory(history, escapeHtml, nodeContext) {
     if (!history?.length) return "";
     return `<section class="ml-sys-session-history" aria-label="历史尝试"><h3>历史尝试</h3>
       ${history.map(attempt => {
-        const [label, tone] = attempt.status === "paused" ? ["已停止", "warning"] : sessionStatuses[attempt.status] || ["等待状态", "neutral"];
+        const [label, tone] = nodeContext && attempt.status === "paused" ? ["已停止", "warning"] : sessionStatuses[attempt.status] || ["等待状态", "neutral"];
         return `<details class="ml-sys-attempt">
           <summary><span>第 ${escapeHtml(attempt.attempt || 1)} 次尝试</span>
             <code>${escapeHtml(attempt.id)}</code>${statusLabel(label, tone)}
           </summary>
           <div class="ml-sys-attempt-body">
-            <p class="ml-sys-note">第 ${escapeHtml(attempt.turn || 1)} 轮 · ${escapeHtml(attempt.tool || "")}</p>
-            <h4>补充指令</h4>${renderGuidanceLog(attempt.guidance, escapeHtml)}
+            <p class="ml-sys-note">${nodeContext ? `第 ${escapeHtml(attempt.turn || 1)} 轮 · ` : "执行工具："}${escapeHtml(attempt.tool || "")}</p>
+            ${nodeContext ? `<h4>补充指令</h4>${renderGuidanceLog(attempt.guidance, escapeHtml)}` : ""}
             <h4>会话事件</h4>${renderSessionEvents(attempt, escapeHtml)}
           </div>
         </details>`;
@@ -1219,7 +1219,7 @@ window.myLoopDemo = {
     </section>`;
   }
 
-  function renderSession({ task, session, nodeContext, canOperate, button, icon, escapeHtml }) {
+  function renderSession({ task, session, nodeContext, history = nodeContext?.history, canOperate, button, icon, escapeHtml }) {
     const running = session?.status === "running";
     const online = session?.connection === "online";
     const canStart = !nodeContext && ["queued", "accepted", "paused", "returned"].includes(task.stage) && !running;
@@ -1240,7 +1240,7 @@ window.myLoopDemo = {
     </header>`;
     if (!session) {
       const empty = canStart ? "启动演练后可查看事件、连接状态和 Agent 提问。" : "该任务暂无可查看的会话记录。";
-      return `<section class="ml-sys-session" aria-label="${title}">${intro}<div class="ml-sys-session-empty"><h3>尚无会话</h3><p>${empty}</p></div>${renderSessionHistory(nodeContext?.history, escapeHtml)}</section>`;
+      return `<section class="ml-sys-session" aria-label="${title}">${intro}<div class="ml-sys-session-empty"><h3>尚无会话</h3><p>${empty}</p></div>${renderSessionHistory(history, escapeHtml, nodeContext)}</section>`;
     }
 
     const [reported, tone] = nodeContext && session.status === "paused" ? ["已停止 · 待继续", "warning"] : sessionStatuses[session.status] || ["等待状态", "neutral"];
@@ -1323,7 +1323,7 @@ window.myLoopDemo = {
 
       return `<section class="ml-sys-session" aria-label="${title}">
         ${intro}${nodeSummary}${sessionSummary}${disconnected}${interaction}
-        ${guidancePanel}${demoControls}${handoff}${events}${renderSessionHistory(nodeContext.history, escapeHtml)}
+        ${guidancePanel}${demoControls}${handoff}${events}${renderSessionHistory(history, escapeHtml, nodeContext)}
       </section>`;
     }
 
@@ -1338,7 +1338,7 @@ window.myLoopDemo = {
     return `<section class="ml-sys-session" aria-label="Agent 会话">
       ${intro}${sessionSummary}${disconnected}${interaction}
       ${events}
-      ${controls}
+      ${controls}${renderSessionHistory(history, escapeHtml)}
     </section>`;
   }
 
@@ -1469,9 +1469,14 @@ const draftLabel = task => taskRepo(task).provider === 'GitLab' ? '草稿 MR' : 
 const currentNode = () => state.page === 'workbench' && selected().id === 'FEAT-301' && state.tab === 'collaboration'
   ? workflowUi.implementations.find(node => node.id === state.nodeView) : undefined;
 const nodeAttempts = (run, node) => run?.nodeAttempts?.[node.id] || [];
+const taskAttempts = task => {
+  const attempts = state.sessions[task.id];
+  // Older previews stored only the latest session for each task.
+  return Array.isArray(attempts) ? attempts : attempts ? [attempts] : [];
+};
 const currentSession = () => {
   const node = currentNode();
-  return node ? nodeAttempts(viewedAgentRun(), node)[0] : state.sessions[selected().id];
+  return node ? nodeAttempts(viewedAgentRun(), node)[0] : taskAttempts(selected())[0];
 };
 const connectionProblem = repo => state.connectionResult?.host === repo.host && state.connectionResult.mode !== 'normal' ? state.connectionResult.mode : null;
 
@@ -1610,7 +1615,10 @@ function renderTask(task) {
     flow: () => renderFlow(task),
     evidence: () => renderEvidence(task),
     history: () => renderHistory(task),
-    session: () => systemUi.renderSession({ task, session: currentSession(), canOperate: canRunAgents(), button, icon, escapeHtml, badge }),
+    session: () => {
+      const [session, ...history] = taskAttempts(task);
+      return systemUi.renderSession({ task, session, history, canOperate: canRunAgents(), button, icon, escapeHtml, badge });
+    },
     collaboration: () => {
       const run = viewedAgentRun();
       const node = currentNode();
@@ -2113,7 +2121,8 @@ function startTask() {
   if (!['queued', 'returned', 'accepted', 'paused'].includes(task.stage)) return;
   const repo = taskRepo(task);
   if (connectionProblem(repo) === 'unreachable') return notice('当前实例不可达。恢复连接后可以重新开始。');
-  const previous = currentSession();
+  const attempts = taskAttempts(task);
+  const previous = attempts[0];
   const attempt = (previous?.attempt || 0) + 1;
   const started = {
     id: task.id + ' · Run ' + attempt,
@@ -2126,7 +2135,7 @@ function startTask() {
     lastSeen: '刚刚',
     events: [],
   };
-  state.sessions[task.id] = started;
+  state.sessions[task.id] = [started, ...attempts];
   sessionEvent(started, '运行已开始', '目标 ' + repoIdentity(repo) + '。准备复现并执行检查。');
   changeTask('running', '进入执行，准备复现与检查');
 }

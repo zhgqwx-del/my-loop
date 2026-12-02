@@ -93,18 +93,18 @@
     }).join("")}</ol>`;
   }
 
-  function renderSessionHistory(history, escapeHtml) {
+  function renderSessionHistory(history, escapeHtml, nodeContext) {
     if (!history?.length) return "";
     return `<section class="ml-sys-session-history" aria-label="历史尝试"><h3>历史尝试</h3>
       ${history.map(attempt => {
-        const [label, tone] = attempt.status === "paused" ? ["已停止", "warning"] : sessionStatuses[attempt.status] || ["等待状态", "neutral"];
+        const [label, tone] = nodeContext && attempt.status === "paused" ? ["已停止", "warning"] : sessionStatuses[attempt.status] || ["等待状态", "neutral"];
         return `<details class="ml-sys-attempt">
           <summary><span>第 ${escapeHtml(attempt.attempt || 1)} 次尝试</span>
             <code>${escapeHtml(attempt.id)}</code>${statusLabel(label, tone)}
           </summary>
           <div class="ml-sys-attempt-body">
-            <p class="ml-sys-note">第 ${escapeHtml(attempt.turn || 1)} 轮 · ${escapeHtml(attempt.tool || "")}</p>
-            <h4>补充指令</h4>${renderGuidanceLog(attempt.guidance, escapeHtml)}
+            <p class="ml-sys-note">${nodeContext ? `第 ${escapeHtml(attempt.turn || 1)} 轮 · ` : "执行工具："}${escapeHtml(attempt.tool || "")}</p>
+            ${nodeContext ? `<h4>补充指令</h4>${renderGuidanceLog(attempt.guidance, escapeHtml)}` : ""}
             <h4>会话事件</h4>${renderSessionEvents(attempt, escapeHtml)}
           </div>
         </details>`;
@@ -112,7 +112,7 @@
     </section>`;
   }
 
-  function renderSession({ task, session, nodeContext, canOperate, button, icon, escapeHtml }) {
+  function renderSession({ task, session, nodeContext, history = nodeContext?.history, canOperate, button, icon, escapeHtml }) {
     const running = session?.status === "running";
     const online = session?.connection === "online";
     const canStart = !nodeContext && ["queued", "accepted", "paused", "returned"].includes(task.stage) && !running;
@@ -133,7 +133,7 @@
     </header>`;
     if (!session) {
       const empty = canStart ? "启动演练后可查看事件、连接状态和 Agent 提问。" : "该任务暂无可查看的会话记录。";
-      return `<section class="ml-sys-session" aria-label="${title}">${intro}<div class="ml-sys-session-empty"><h3>尚无会话</h3><p>${empty}</p></div>${renderSessionHistory(nodeContext?.history, escapeHtml)}</section>`;
+      return `<section class="ml-sys-session" aria-label="${title}">${intro}<div class="ml-sys-session-empty"><h3>尚无会话</h3><p>${empty}</p></div>${renderSessionHistory(history, escapeHtml, nodeContext)}</section>`;
     }
 
     const [reported, tone] = nodeContext && session.status === "paused" ? ["已停止 · 待继续", "warning"] : sessionStatuses[session.status] || ["等待状态", "neutral"];
@@ -216,7 +216,7 @@
 
       return `<section class="ml-sys-session" aria-label="${title}">
         ${intro}${nodeSummary}${sessionSummary}${disconnected}${interaction}
-        ${guidancePanel}${demoControls}${handoff}${events}${renderSessionHistory(nodeContext.history, escapeHtml)}
+        ${guidancePanel}${demoControls}${handoff}${events}${renderSessionHistory(history, escapeHtml, nodeContext)}
       </section>`;
     }
 
@@ -231,7 +231,7 @@
     return `<section class="ml-sys-session" aria-label="Agent 会话">
       ${intro}${sessionSummary}${disconnected}${interaction}
       ${events}
-      ${controls}
+      ${controls}${renderSessionHistory(history, escapeHtml)}
     </section>`;
   }
 
