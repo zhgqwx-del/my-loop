@@ -4,7 +4,7 @@ MyLoop 是一个研发协同桌面项目。仓库包含 R1 桌面试点和可在
 
 ## 运行 R1 桌面版
 
-桌面版用 Tauri、React 和 SQLite。在 macOS 上准备 Git、Xcode Command Line Tools、Rust stable、独立安装的 Node.js 22 或更新版本、pnpm 11，以及已登录的 Codex CLI。安装依赖后可启动开发窗口：
+桌面版用 Tauri、React 和 SQLite。在 macOS 上准备 Git、Xcode Command Line Tools、Rust stable、独立安装的 Node.js 22 或更新版本、pnpm 11，以及已登录的 Codex CLI。发布草稿 PR 时还需要登录 GitHub CLI。安装依赖后可启动开发窗口：
 
 ```sh
 pnpm install --frozen-lockfile
@@ -32,17 +32,12 @@ open src-tauri/target/debug/bundle/macos/MyLoop.app
 
 下载仓库后，用浏览器打开 [`prototype/MyLoop.html`](prototype/MyLoop.html)。也可以打开 [`prototype/dist/index.html`](prototype/dist/index.html) 查看分文件版本。项目、账号、仓库地址、任务、候选及检查结果均为本地演示数据。
 
-## 复现工作台缺陷
+## 检查原型
 
-在「活动平台 → 工作台」选中「推进中」，搜索 `分页空白`，打开唯一结果 `BUG-128`。初始版本会清空搜索与筛选。预期是详情打开后，搜索词、筛选和匹配结果都保留。
+使用 Node.js 22 或更新版本，在仓库根目录运行工作台回归，检查打开搜索结果后是否保留搜索词、筛选和匹配结果。
 
-使用 Node.js 22 或更新版本，在仓库根目录运行：
-
-```sh
-node scripts/check-workbench.mjs --expect-known-bug
-```
-
-修复后运行 `node scripts/check-workbench.mjs` 验证预期行为。
+- `node scripts/check-workbench.mjs` 验证两个入口。原始基线 `59e433c` 可用该命令的 `--expect-known-bug` 参数复现故障。
+- `node scripts/check-session-history.mjs` 验证新尝试开始后能回看上轮的人工答复。在尚未合入 [PR #4](https://github.com/zhgqwx-del/my-loop/pull/4) 的基线上，使用 `--expect-known-bug` 复现原型故障。
 
 ## 更新单文件入口
 
